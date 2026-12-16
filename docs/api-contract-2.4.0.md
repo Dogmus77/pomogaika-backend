@@ -23,6 +23,10 @@ promo price when there is one; what the user pays = `discount_price ?? price`.
   - Present (apps ≥ 2.4 always send it): only those stores are returned.
   - Absent (apps 2.3.x): the 2.3.0 set minus DIA — i.e. **never** `hiperber`
     or `alcampo`, so old apps don't get wines they would filter out.
+  - Ids are case-insensitive, spaces around commas are fine, a blank value counts as
+    absent. Unknown ids (e.g. `dia`) are ignored; if no id is known → **422**.
+  - `/search` keeps the old single `store` param: on its own it returns that store;
+    together with `stores` it narrows the set.
 - App migration: drop `dia` from enabled stores; if nothing is left, enable all.
   Favorites from DIA stay, marked unavailable by `/favorites/sync` (below).
 
