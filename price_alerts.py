@@ -26,6 +26,7 @@ Admin: POST /admin/jobs/price-drops?dry_run=true shows who would get which text.
 
 import asyncio
 import logging
+import time
 import os
 import re
 import uuid
@@ -321,12 +322,20 @@ def _apply(plan: Plan, delivered: set[str], now: datetime) -> Counter:
                 notified.setdefault(d.wine_id, (d.new, []))[1].append(push.device_id)
 
     def run(label: str, query) -> None:
-        try:
-            query.execute()
-            done[label] += 1
-        except Exception as e:
-            done[f"{label}_failed"] += 1
-            logger.error(f"Price-drop job: {label} update failed: {type(e).__name__}: {e}")
+        # One retry: the pushes have already gone out, so a lost "notified" update would
+        # let the same drop push again tomorrow.
+        for attempt in (1, 2):
+            try:
+                query.execute()
+                done[label] += 1
+                return
+            except Exception as e:
+                if attempt == 1:
+                    time.sleep(2)
+                    continue
+                done[f"{label}_failed"] += 1
+                logger.error(f"Price-drop job: {label} update failed after a retry "
+                             f"(may push the same drop again tomorrow): {type(e).__name__}: {e}")
 
     for wine_id, (price, devices) in notified.items():
         for i in range(0, len(devices), 100):

@@ -12,6 +12,7 @@ Contracts: docs/api-contract-2.3.0.md, docs/api-contract-2.4.0.md §5.
 """
 
 import asyncio
+import os
 import base64
 import binascii
 import io
@@ -322,7 +323,8 @@ async def wine_pairings(req: PairingsRequest, request: Request):
 
 SCAN_MAX_IMAGE_B64 = 1536 * 1024            # contract: base64 over 1.5 MB -> 413
 SCAN_MAX_BODY = SCAN_MAX_IMAGE_B64 + 16 * 1024
-SCAN_MAX_PIXELS = 40_000_000                # a small file can still decode to a huge image
+SCAN_MAX_PIXELS = 16_000_000                # a small file can still decode to a huge image;
+                                            # 16 MP keeps decoding well inside Render's memory
 SCAN_MAX_SIDE = 1024                        # ~1400 image tokens at most (w*h/750)
 SCAN_JPEG_QUALITY = 85
 SCAN_PER_DEVICE_PER_DAY = 20
@@ -398,6 +400,11 @@ def _prepare_image(b64: str) -> bytes:
 
 # Scans per device for the current UTC day: {(date, device_id): count}.
 _scan_daily: dict[tuple[str, str], int] = {}
+# Ceiling on all scans per UTC day, whatever device ids or IPs a client sends: the
+# per-device and per-IP limits can be sidestepped by a script, this one caps the spend
+# (Haiku ≈ $0.0003 per scan → 1500 scans ≈ $0.45/day). Env SCAN_DAILY_LIMIT overrides.
+SCAN_DAILY_LIMIT = int(os.environ.get("SCAN_DAILY_LIMIT", "1500"))
+_scan_total: dict[str, int] = {}
 
 
 def _take_daily_scan(device_id: str) -> tuple[str, str]:
@@ -408,13 +415,21 @@ def _take_daily_scan(device_id: str) -> tuple[str, str]:
     key = (today, device_id)
     if _scan_daily.get(key, 0) >= SCAN_PER_DEVICE_PER_DAY:
         raise HTTPException(status_code=429, detail="Daily scan limit reached, try again tomorrow")
+    for day in [d for d in _scan_total if d != today]:
+        del _scan_total[day]
+    if _scan_total.get(today, 0) >= SCAN_DAILY_LIMIT:
+        logger.warning(f"/scan: global daily limit {SCAN_DAILY_LIMIT} reached")
+        raise HTTPException(status_code=429, detail="Daily scan limit reached, try again tomorrow")
     _scan_daily[key] = _scan_daily.get(key, 0) + 1
+    _scan_total[today] = _scan_total.get(today, 0) + 1
     return key
 
 
 def _refund_daily_scan(key: tuple[str, str]) -> None:
     if _scan_daily.get(key, 0) > 0:
         _scan_daily[key] -= 1
+    if _scan_total.get(key[0], 0) > 0:
+        _scan_total[key[0]] -= 1
 
 
 async def _read_body(request: Request, limit: int) -> bytes:
