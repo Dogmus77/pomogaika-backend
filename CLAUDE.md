@@ -2,7 +2,7 @@
 
 ## What is this
 
-Python/FastAPI backend for Pomogaika wine recommendation app. Parses real-time wine data from 4 Spanish supermarket chains (Consum, Mercadona, Masymas, DIA) and provides AI sommelier recommendations.
+Python/FastAPI backend for Pomogaika wine recommendation app. Parses real-time wine data from 6 Spanish supermarket chains (Mercadona, Consum, Masymas, Condis, Froiz, Hiperber) and provides AI sommelier recommendations. DIA was removed in 2.4 (dia.es blocks automated access).
 
 **Production URL:** https://pomogaika-api.onrender.com
 **Privacy policy:** https://pomogaika.info/privacy-policy.html
@@ -21,8 +21,8 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 |---|---|
 | `main.py` | FastAPI server — endpoints, caching, wine fetching, localized expert notes |
 | `sommelier.py` | Sommelier engine — pairing matrix (dish + cooking + cuisine → wine style/grapes/regions) |
-| `wine_parser.py` | Store parsers: ConsumParser, MercadonaParser, MasymasParser, DIAParser, WineAggregator |
-| `render.yaml` | Render.com deployment config (Frankfurt, free tier, Python 3.11) |
+| `wine_parser.py` | Store parsers: ConsumParser, MercadonaParser, MasymasParser (+ HiperberParser, same Aktios platform), CondisParser, FroizParser, AlcampoParser (not registered), WineAggregator |
+| `render.yaml` | Render.com blueprint (Frankfurt, Python 3.11). Its `plan: free` is stale: the live service is on a paid plan set in the dashboard |
 | `requirements.txt` | fastapi, uvicorn, requests, pydantic, httpx |
 | `Procfile` | `uvicorn main:app` for Render |
 
@@ -30,22 +30,27 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 
 | Endpoint | Purpose | Key Params |
 |---|---|---|
-| `GET /recommend` | AI sommelier recommendations | `dish`, `cooking_method`, `meal_time`, `cuisine`, `min_price`, `max_price`, `lang`, `limit` (default 80) |
-| `GET /search` | Wine catalog search | `query`, `wine_type`, `min_price`, `max_price`, `store`, `limit` (default 80) |
+| `GET /recommend` | AI sommelier recommendations | `dish`, `cooking_method`, `meal_time`, `cuisine`, `min_price`, `max_price`, `lang`, `limit` (default 80), `stores` |
+| `GET /search` | Wine catalog search | `query`, `wine_type`, `min_price`, `max_price`, `store`, `stores`, `limit` (default 80) |
 | `GET /stores` | List supported stores | — |
 | `GET /health` | Health check + cache stats | — |
-| `GET /debug/store/{name}` | Debug individual store parser | — |
+| `GET /debug/store/{name}` | Debug individual store parser (admin JWT) | — |
+
+`stores` = comma-separated store ids the app has enabled (apps ≥ 2.4 always send it).
+Absent: the 2.3 set (mercadona, consum, masymas, condis, froiz), never hiperber,
+so 2.3.x apps don't get wines they can't show. Unknown ids are ignored; none known → 422.
+See `docs/api-contract-2.4.0.md` §1 and `parse_stores()` in `main.py`.
 
 ## Architecture
 
 ### Data Pipeline
-1. `fetch_wines_sync()` loads wines from 4 stores in parallel:
+1. `fetch_wines_sync()` loads wines from 7 stores in parallel:
    - Standard search: `limit_per_store=80` per wine type (tinto, blanco, rosado, cava)
    - Premium search: `search_premium(limit_per_query=40)` — 10 queries (reserva, gran reserva, crianza rioja, ribera del duero, priorat, etc.)
 2. Non-wine exclusion filter removes: jamon, bocadillo, ron, whisky, cerveza, queso, chorizo, aceite, vinagre, paté, conserva, atún, etc.
 3. Results cached for 30 minutes
 4. Cache pre-warms on startup (postal_code="46001")
-5. Cold start: up to 90 seconds (Render free tier spins down)
+5. A deploy or restart starts with an empty cache: the first requests wait for the warmup (up to 90 s)
 
 ### Sommelier Engine (sommelier.py)
 - Pairing matrix: dish + cooking_method + cuisine → recommended wine style, grapes, regions
@@ -59,16 +64,27 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 
 ## Stores
 
-| Store | ID | Coverage |
-|---|---|---|
-| Consum | `consum` | Valencia, Cataluña, Murcia |
-| Mercadona | `mercadona` | All Spain |
-| Masymas | `masymas` | Valencia, Alicante, Murcia |
-| DIA | `dia` | All Spain |
+| Store | ID | Coverage | Source |
+|---|---|---|---|
+| Mercadona | `mercadona` | All Spain | Algolia search |
+| Consum | `consum` | Valencia, Cataluña, Murcia | Aktios-style REST |
+| Masymas | `masymas` | Valencia, Alicante, Murcia | Aktios REST (`tienda.masymas.com`) |
+| Condis | `condis` | Cataluña | Empathy.co search |
+| Froiz | `froiz` | Galicia, Castilla y León | `servicios.froiz.com` REST |
+| Hiperber | `hiperber` | Alicante, Murcia, Valencia | Aktios REST (`tienda.hiperber.com`), new in 2.4 |
+| (Alcampo) | — | — | parser kept but NOT registered: AWS WAF blocks non-browser clients; we don't disguise the server |
+
+Alcampo: ≤ 15 requests per refresh (14 used), one at a time, no cookies/tokens/browser
+disguise. A 403/405/429, WAF challenge or non-JSON answer stops it for 2 h and is logged.
+`discount_price` only from `promoPrice` (a real shelf-price cut); multi-buy promos
+("2x1", "2ª unidad") and leaflet tags are not discounts.
+
+Before pushing a parser change, run the real refresh locally with fresh deps (see the
+memory rule): one invalid wine once emptied the live catalogue.
 
 ## Deployment (Render)
 
-- Region: Frankfurt, free tier
+- Region: Frankfurt, paid plan (no spin-down)
 - Auto-deploy from git push
 - Health check: `/health`
 - Timeout: 120s configured in mobile clients

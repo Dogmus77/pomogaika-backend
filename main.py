@@ -20,10 +20,12 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 from sommelier import SommelierEngine
-from wine_parser import WineAggregator, WineType, Wine as ParserWine
+from wine_parser import WineAggregator, WineType, Store, Wine as ParserWine
 from content_routes import admin_router, public_router
 from ai_routes import router as ai_router
 from auth import require_admin
+import prices          # 2.4: catalogue snapshot, /favorites/sync, /deals
+import price_alerts    # 2.4: daily price-drop push
 
 app = FastAPI(
     title="Pomogaika Wine API",
@@ -34,7 +36,9 @@ app = FastAPI(
 # Content API routers (articles, events, experts, admin)
 app.include_router(admin_router)
 app.include_router(public_router)
-app.include_router(ai_router)          # /ask, /pairings (2.3.0)
+app.include_router(ai_router)          # /ask, /pairings (2.3.0), /scan (2.4.0)
+app.include_router(prices.router)      # /favorites/sync, /deals (2.4.0)
+app.include_router(price_alerts.admin_router)  # /admin/jobs/price-drops (2.4.0)
 
 app.add_middleware(
     CORSMiddleware,
@@ -66,6 +70,7 @@ async def startup_warmup():
     """Pre-warm wine cache on server start"""
     print("🚀 Starting cache warmup...")
     asyncio.create_task(_warmup_cache())
+    price_alerts.start_price_drop_scheduler()
 
 
 async def _warmup_cache():
@@ -171,7 +176,7 @@ def fetch_wines_sync(postal_code: str = "46001") -> list[ParserWine]:
         # D.O. Granada wines say "Granada".
         "granadas",
     ]
-    # Drinks shelved next to wine, matched as whole words: DIA returns cider for "cava"
+    # Drinks shelved next to wine, matched as whole words: DIA returned cider for "cava"
     # (it showed up first under party -> sparkling), and grape must and an alcohol-free
     # "tinto" soft drink came back as red wine.
     _EXCLUDE_WORDS = re.compile(r"\b(sidra|cider|mosto|bebida)\b", re.IGNORECASE)
@@ -244,6 +249,7 @@ async def _refresh_wines(postal_code: str) -> None:
             wine_cache["wines"] = wines
             wine_cache["last_update"] = now
             print(f"\u2705 Cache updated: {len(wines)} wines ({len(fresh)} fresh)")
+            prices.schedule_snapshot(fresh)   # background write to Supabase, never raises
         else:
             print("\u274C Refresh returned no wines, keeping the previous cache")
     except Exception as e:
@@ -276,6 +282,48 @@ async def get_wines(postal_code: str = "46001") -> list[WineResponse]:
     return wine_cache["wines"]
 
 
+# === Stores ===
+
+# Store ids in 2.4: mercadona, consum, masymas, condis, froiz, hiperber (DIA removed; Alcampo blocked by AWS WAF).
+STORE_IDS = tuple(s.value for s in Store)
+# What a request without `stores` gets (apps 2.3.x): the 2.3.0 set minus DIA. Never a store
+# added in 2.4: those apps can neither show nor filter it.
+LEGACY_STORE_IDS = frozenset(STORE_IDS) - {Store.HIPERBER.value}
+
+
+def parse_stores(stores: Optional[str], default: frozenset = LEGACY_STORE_IDS) -> frozenset:
+    """The `stores` query param (comma-separated store ids) as a set of known ids.
+    Absent or blank -> `default`. Unknown ids are dropped, so an app that still sends a
+    store we removed (as DIA was in 2.4) keeps working; a list with no known id -> 422."""
+    if stores is None or not stores.strip():
+        return default
+    requested = {s.strip().lower() for s in stores.split(",") if s.strip()}
+    known = frozenset(requested & set(STORE_IDS))
+    if not known:
+        raise HTTPException(
+            status_code=422,
+            detail=f"stores: no known store id in '{stores}'. Known: {', '.join(STORE_IDS)}",
+        )
+    return known
+
+
+STORES_PARAM_DOC = ("Comma-separated store ids the user has enabled: " + ", ".join(STORE_IDS)
+                    + ". Absent: the 2.3 set (without hiperber).")
+
+prices.bind_catalogue(get_wines=get_wines, wine_cache=wine_cache, cache_ready=cache_ready)
+
+async def _catalogue_for_routers() -> list[WineResponse]:
+    """The whole cached catalogue for routers that can't import this module (POST /scan
+    in ai_routes.py). Waits for the warm-up like /search does."""
+    try:
+        await asyncio.wait_for(cache_ready.wait(), timeout=90)
+    except asyncio.TimeoutError:
+        pass
+    return await get_wines()
+
+app.state.wine_catalogue = _catalogue_for_routers
+
+
 # === Endpoints ===
 
 @app.get("/")
@@ -283,7 +331,7 @@ async def root():
     return {
         "name": "Pomogaika Wine API",
         "version": "2.0.0",
-        "stores": ["Consum", "Mercadona", "Masymas", "DIA", "Condis"],
+        "stores": ["Mercadona", "Consum", "Masymas", "Condis", "Froiz", "Hiperber"],
         "endpoints": ["/recommend", "/search", "/expert", "/health"]
     }
 
@@ -340,10 +388,12 @@ async def recommend_wines(
     max_price: float = Query(30.0, description="Maximum price"),
     postal_code: str = Query("46001", description="Postal code"),
     limit: int = Query(80, description="Number of results"),
-    lang: str = Query("ru", description="Language: ru, uk, be, en, es")
+    lang: str = Query("ru", description="Language: ru, uk, be, en, es"),
+    stores: Optional[str] = Query(None, description=STORES_PARAM_DOC),
 ):
     """Get wine recommendations with real store data"""
-    
+    allowed_stores = parse_stores(stores)
+
     # Wait for cache to be ready (max 90 seconds on cold start)
     try:
         await asyncio.wait_for(cache_ready.wait(), timeout=90)
@@ -364,8 +414,8 @@ async def recommend_wines(
     all_wines = await get_wines(postal_code)
     data_source = "live" if wine_cache["last_update"] else "cache"
     
-    # 3. Filter by wine type
-    filtered = [w for w in all_wines if w.wine_type == primary_rec.wine_type]
+    # 3. Filter by the user's stores and the wine type
+    filtered = [w for w in all_wines if w.store in allowed_stores and w.wine_type == primary_rec.wine_type]
     
     # 4. Filter by price
     filtered = [w for w in filtered if min_price <= (w.discount_price or w.price) <= max_price]
@@ -568,12 +618,18 @@ async def search_wines(
     region: Optional[str] = Query(None, description="DO Region"),
     min_price: float = Query(0, description="Minimum price"),
     max_price: float = Query(100.0, description="Maximum price"),
-    store: Optional[str] = Query(None, description="consum, mercadona, masymas, dia, condis"),
+    store: Optional[str] = Query(None, description="One store id (2.3 apps); narrows `stores` when both are sent"),
     postal_code: str = Query("46001", description="Postal code"),
-    limit: int = Query(80, description="Number of results")
+    limit: int = Query(80, description="Number of results"),
+    stores: Optional[str] = Query(None, description=STORES_PARAM_DOC),
 ):
     """Search wines with filters"""
-    
+    allowed_stores = parse_stores(stores)
+    if store:
+        # The single-store filter keeps working: on its own it names the store outright
+        # (old apps only ever send their own store ids); with `stores` it narrows the set.
+        allowed_stores = (allowed_stores & {store}) if stores and stores.strip() else frozenset({store})
+
     # Wait for cache to be ready
     try:
         await asyncio.wait_for(cache_ready.wait(), timeout=90)
@@ -581,8 +637,8 @@ async def search_wines(
         pass
     
     all_wines = await get_wines(postal_code)
-    filtered = all_wines
-    
+    filtered = [w for w in all_wines if w.store in allowed_stores]
+
     # Filters
     if query:
         query_lower = query.lower()
@@ -594,9 +650,6 @@ async def search_wines(
     if region:
         region_lower = region.lower()
         filtered = [w for w in filtered if w.region and region_lower in w.region.lower()]
-    
-    if store:
-        filtered = [w for w in filtered if w.store == store]
     
     # Price
     filtered = [w for w in filtered if min_price <= (w.discount_price or w.price) <= max_price]
@@ -616,16 +669,16 @@ async def get_stores():
     return {
         "stores": [
             {
-                "id": "consum",
-                "name": "Consum",
-                "has_ean": True,
-                "coverage": "Valencia, Cataluña, Murcia, Castilla-La Mancha"
-            },
-            {
                 "id": "mercadona",
                 "name": "Mercadona",
                 "has_ean": False,
                 "coverage": "Toda España"
+            },
+            {
+                "id": "consum",
+                "name": "Consum",
+                "has_ean": True,
+                "coverage": "Valencia, Cataluña, Murcia, Castilla-La Mancha"
             },
             {
                 "id": "masymas",
@@ -634,25 +687,42 @@ async def get_stores():
                 "coverage": "Valencia, Alicante, Murcia"
             },
             {
-                "id": "dia",
-                "name": "DIA",
-                "has_ean": False,
-                "coverage": "Toda España"
-            },
-            {
                 "id": "condis",
                 "name": "Condis",
                 "has_ean": False,
                 "coverage": "Cataluña (Barcelona)"
-            }
+            },
+            {
+                "id": "froiz",
+                "name": "Froiz",
+                "has_ean": False,
+                "coverage": "Galicia, Castilla y León, Asturias"
+            },
+            {
+                "id": "hiperber",
+                "name": "Hiperber",
+                "has_ean": True,
+                "coverage": "Alicante, Murcia, Valencia"
+            },
         ]
     }
 
 
 @app.get("/debug/store/{store_name}")
 async def debug_store(store_name: str, user=Depends(require_admin)):
-    """Debug endpoint: test individual store parser"""
+    """Debug endpoint: test individual store parser (one search, 5 red wines)"""
     import traceback
+    import wine_parser as wp
+
+    parsers = {
+        "mercadona": wp.MercadonaParser,
+        "consum": wp.ConsumParser,
+        "masymas": wp.MasymasParser,
+        "condis": wp.CondisParser,
+        "froiz": wp.FroizParser,
+        "hiperber": wp.HiperberParser,
+        "alcampo": wp.AlcampoParser,
+    }
     
     result = {
         "store": store_name,
@@ -664,10 +734,11 @@ async def debug_store(store_name: str, user=Depends(require_admin)):
     }
     
     try:
+        if store_name not in parsers:
+            result["error"] = f"Unknown store: {store_name}"
+            return result
+
         if store_name == "masymas":
-            from wine_parser import MasymasParser, WineType
-            parser = MasymasParser()
-            
             # Test raw HTTP request first
             import requests as req
             raw_resp = req.get(
@@ -686,53 +757,18 @@ async def debug_store(store_name: str, user=Depends(require_admin)):
                 "body_length": len(raw_resp.text),
                 "body_preview": raw_resp.text[:500],
             }
-            
-            wines = parser.search_wines(WineType.TINTO, limit=5)
-            result["wines_count"] = len(wines)
-            result["sample_wines"] = [
-                {"name": w.name, "price": w.price, "brand": w.brand, "region": w.region}
-                for w in wines[:3]
-            ]
-            result["status"] = "ok" if wines else "empty"
-            
-        elif store_name == "dia":
-            from wine_parser import DIAParser, WineType
-            parser = DIAParser()
-            wines = parser.search_wines(WineType.TINTO, limit=5)
-            result["wines_count"] = len(wines)
-            result["sample_wines"] = [
-                {"name": w.name, "price": w.price, "brand": w.brand, "region": w.region}
-                for w in wines[:3]
-            ]
-            result["status"] = "ok" if wines else "empty"
-            
-        elif store_name == "consum":
-            from wine_parser import ConsumParser, WineType
-            parser = ConsumParser()
-            wines = parser.search_wines(WineType.TINTO, limit=5)
-            result["wines_count"] = len(wines)
-            result["status"] = "ok" if wines else "empty"
-            
-        elif store_name == "mercadona":
-            from wine_parser import MercadonaParser, WineType
-            parser = MercadonaParser()
-            wines = parser.search_wines(WineType.TINTO, limit=5)
-            result["wines_count"] = len(wines)
-            result["status"] = "ok" if wines else "empty"
 
-        elif store_name == "condis":
-            from wine_parser import CondisParser, WineType
-            parser = CondisParser()
-            wines = parser.search_wines(WineType.TINTO, limit=5)
-            result["wines_count"] = len(wines)
-            result["sample_wines"] = [
-                {"name": w.name, "price": w.price, "brand": w.brand, "region": w.region}
-                for w in wines[:3]
-            ]
-            result["status"] = "ok" if wines else "empty"
-
-        else:
-            result["error"] = f"Unknown store: {store_name}"
+        # run the blocking parser off the event loop
+        parser = parsers[store_name]()
+        wines = await asyncio.get_event_loop().run_in_executor(
+            executor, lambda: parser.search_wines(WineType.TINTO, limit=5))
+        result["wines_count"] = len(wines)
+        result["sample_wines"] = [
+            {"name": w.name, "price": w.price, "discount_price": w.discount_price,
+             "brand": w.brand, "region": w.region, "url": w.url, "image_url": w.image_url}
+            for w in wines[:3]
+        ]
+        result["status"] = "ok" if wines else "empty"
             
     except Exception as e:
         result["status"] = "error"

@@ -51,7 +51,7 @@ ATTRIBUTION_FOOTER_RE = re.compile(
     re.DOTALL,
 )
 
-SYSTEM_PROMPT = """You translate content for Pomogaika, an app that helps people choose wine in Spanish supermarkets (Consum, Mercadona, Masymas, DIA, Condis, Froiz).
+SYSTEM_PROMPT = """You translate content for Pomogaika, an app that helps people choose wine in Spanish supermarkets (Consum, Mercadona, Masymas, Condis, Froiz, Hiperber).
 
 Translate the value of every field in the JSON you are given, and return the same fields.
 

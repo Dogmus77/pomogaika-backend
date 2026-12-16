@@ -24,16 +24,22 @@ def get_claude() -> anthropic.AsyncAnthropic:
     return _client
 
 
-async def structured_json(*, system: str, user: str, schema: dict, label: str,
+async def structured_json(*, system: str, user: str | list[dict], schema: dict, label: str,
                           model: str = HAIKU, effort: str = "low", max_tokens: int = 4000,
+                          thinking: dict | None = None,
                           timeout: float | None = None, max_retries: int | None = None) -> dict | None:
     """One structured-output request. Returns the parsed JSON object, or None when
     the call fails, is cut off, is declined, or doesn't return a JSON object.
-    Failures are logged with `label`; callers decide what None means for them."""
+    Failures are logged with `label`; callers decide what None means for them.
+
+    `user` is the user turn: text, or a list of content blocks (an image block before
+    the text block for /scan). `thinking` is passed through when given, e.g.
+    {"type": "disabled"}, which Haiku 5.5 accepts at effort high or lower."""
     client = get_claude()
     options = {k: v for k, v in (("timeout", timeout), ("max_retries", max_retries)) if v is not None}
     if options:
         client = client.with_options(**options)
+    extra = {"thinking": thinking} if thinking is not None else {}
     for attempt in (1, 2):
         try:
             message = await client.messages.create(
@@ -43,11 +49,16 @@ async def structured_json(*, system: str, user: str, schema: dict, label: str,
                 output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
                 system=system,
                 messages=[{"role": "user", "content": user}],
+                **extra,
             )
         except anthropic.APIError as e:
             # The SDK has already retried 429/5xx/connection errors by this point.
             logger.error(f"{label}: {type(e).__name__}: {e}")
             return None
+
+        usage = getattr(message, "usage", None)
+        if usage is not None:
+            logger.info(f"{label}: {usage.input_tokens} in / {usage.output_tokens} out tokens")
 
         # Haiku 5.5 has no server-side refusal fallback, and a cut-off reply isn't valid JSON.
         if message.stop_reason != "end_turn":

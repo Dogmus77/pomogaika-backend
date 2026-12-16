@@ -57,6 +57,64 @@ def _all_tokens(sb) -> list[dict]:
             return rows
 
 
+def _message(messaging, token: str, title: str, body: str, data: Optional[dict] = None):
+    """One FCM message. Every data value must be a string."""
+    return messaging.Message(
+        notification=messaging.Notification(title=title, body=body),
+        data={str(k): str(v) for k, v in (data or {}).items()},
+        token=token,
+        apns=messaging.APNSConfig(
+            payload=messaging.APNSPayload(aps=messaging.Aps(sound="default", badge=1))
+        ),
+        android=messaging.AndroidConfig(
+            priority="high",
+            notification=messaging.AndroidNotification(
+                sound="default", channel_id="pomogaika_content",
+            ),
+        ),
+    )
+
+
+def _send_messages(sb, messaging, items: list[tuple[dict, "messaging.Message"]]) -> dict:
+    """Send (row, message) pairs in chunks and delete the tokens FCM reports as
+    unregistered. `row` needs a device_id. Returns sent / failed / cleaned counts and
+    the device_ids whose message was accepted."""
+    sent = 0
+    failed = 0
+    stale: list[str] = []
+    delivered: list[str] = []
+    # FCM accepts up to 500 messages per send_each call; sending one by one was
+    # a round trip per device.
+    for i in range(0, len(items), 500):
+        chunk = items[i:i + 500]
+        try:
+            batch = messaging.send_each([message for _, message in chunk])
+        except Exception as e:
+            logger.error(f"Push batch {i // 500} failed entirely: {e}")
+            failed += len(chunk)
+            continue
+        for (row, _), resp in zip(chunk, batch.responses):
+            if resp.success:
+                sent += 1
+                delivered.append(row["device_id"])
+            else:
+                failed += 1
+                if isinstance(resp.exception, messaging.UnregisteredError):
+                    stale.append(row["device_id"])
+                else:
+                    logger.error(f"Push failed for {row['device_id']}: {resp.exception}")
+
+    if stale:
+        try:
+            for i in range(0, len(stale), 100):
+                sb.table("device_tokens").delete().in_("device_id", stale[i:i + 100]).execute()
+            logger.info(f"Cleaned up {len(stale)} stale push tokens")
+        except Exception as e:
+            logger.error(f"Failed to clean stale tokens: {e}")
+
+    return {"sent": sent, "failed": failed, "cleaned": len(stale), "delivered": delivered}
+
+
 def send_push_to_all(title: str, body: str, data: Optional[dict] = None,
                      translations: Optional[dict] = None):
     """
@@ -85,55 +143,45 @@ def send_push_to_all(title: str, body: str, data: Optional[dict] = None,
 
     def build(row: dict) -> "messaging.Message":
         text = translations.get(row.get("language") or "", {"title": title, "body": body})
-        return messaging.Message(
-            notification=messaging.Notification(title=text["title"], body=text["body"]),
-            data=data or {},
-            token=row["fcm_token"],
-            apns=messaging.APNSConfig(
-                payload=messaging.APNSPayload(aps=messaging.Aps(sound="default", badge=1))
-            ),
-            android=messaging.AndroidConfig(
-                priority="high",
-                notification=messaging.AndroidNotification(
-                    sound="default", channel_id="pomogaika_content",
-                ),
-            ),
-        )
+        return _message(messaging, row["fcm_token"], text["title"], text["body"], data)
 
-    sent = 0
-    failed = 0
-    stale: list[str] = []
-    # FCM accepts up to 500 messages per send_each call; sending one by one was
-    # a round trip per device.
-    for i in range(0, len(tokens), 500):
-        chunk = tokens[i:i + 500]
-        try:
-            batch = messaging.send_each([build(row) for row in chunk])
-        except Exception as e:
-            logger.error(f"Push batch {i // 500} failed entirely: {e}")
-            failed += len(chunk)
-            continue
-        for row, resp in zip(chunk, batch.responses):
-            if resp.success:
-                sent += 1
-            else:
-                failed += 1
-                if isinstance(resp.exception, messaging.UnregisteredError):
-                    stale.append(row["device_id"])
-                else:
-                    logger.error(f"Push failed for {row['device_id']}: {resp.exception}")
-
-    if stale:
-        try:
-            for i in range(0, len(stale), 100):
-                sb.table("device_tokens").delete().in_("device_id", stale[i:i + 100]).execute()
-            logger.info(f"Cleaned up {len(stale)} stale push tokens")
-        except Exception as e:
-            logger.error(f"Failed to clean stale tokens: {e}")
+    result = _send_messages(sb, messaging, [(row, build(row)) for row in tokens])
 
     by_lang = sorted({row.get("language") or "?" for row in tokens})
-    logger.info(f"Push sent: {sent} ok, {failed} failed, {len(stale)} cleaned, languages {by_lang}")
-    return {"sent": sent, "failed": failed, "cleaned": len(stale), "translated": sorted(translations)}
+    logger.info(f"Push sent: {result['sent']} ok, {result['failed']} failed, "
+                f"{result['cleaned']} cleaned, languages {by_lang}")
+    return {"sent": result["sent"], "failed": result["failed"], "cleaned": result["cleaned"],
+            "translated": sorted(translations)}
+
+
+def send_push_to_devices(messages: list[dict]) -> dict:
+    """
+    Send a personal push to each listed device (e.g. the daily price-drop push).
+
+    `messages`: [{"device_id", "fcm_token", "title", "body", "data"}], one per device,
+    text already in the device's language. Same chunking and stale-token cleanup as
+    send_push_to_all. Returns {"sent", "failed", "cleaned", "delivered": [device_id]}.
+    Blocking: call it from a worker thread.
+    """
+    from supabase_client import get_supabase
+
+    if not messages:
+        return {"sent": 0, "failed": 0, "cleaned": 0, "delivered": []}
+
+    app = _init_firebase()
+    if app is None:
+        logger.error("Cannot send push: Firebase not initialized")
+        return {"sent": 0, "failed": len(messages), "cleaned": 0, "delivered": [],
+                "error": "Firebase not configured"}
+
+    from firebase_admin import messaging
+
+    items = [(m, _message(messaging, m["fcm_token"], m["title"], m["body"], m.get("data")))
+             for m in messages]
+    result = _send_messages(get_supabase(), messaging, items)
+    logger.info(f"Personal push sent: {result['sent']} ok, {result['failed']} failed, "
+                f"{result['cleaned']} cleaned")
+    return result
 
 
 async def send_push_async(title: str, body: str, data: Optional[dict] = None,

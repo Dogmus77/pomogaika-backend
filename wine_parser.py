@@ -3,7 +3,11 @@ Wine Parser PoC - Consum & Mercadona
 Fetching wine data from Spanish supermarkets
 """
 
+import http.cookiejar
 import re
+import threading
+import time
+import unicodedata
 import requests
 import json
 from dataclasses import dataclass, asdict
@@ -20,12 +24,25 @@ class WineType(Enum):
 
 
 class Store(Enum):
-    CONSUM = "consum"
+    # DIA left in 2.4: dia.es blocks automated access.
     MERCADONA = "mercadona"
+    CONSUM = "consum"
     MASYMAS = "masymas"
-    DIA = "dia"
     CONDIS = "condis"
     FROIZ = "froiz"
+    HIPERBER = "hiperber"   # new in 2.4
+
+
+def _wine_type_from_name(name: str) -> Optional[str]:
+    """Wine type from a product name, in the same order as every parser's _extract_wine_type
+    (so "Cava brut rosado" is a rosado here too); champagne counts as cava, as at Condis."""
+    name_lower = name.lower()
+    for word in ("tinto", "blanco", "rosado", "cava", "espumoso"):
+        if word in name_lower:
+            return word
+    if "champagne" in name_lower or "champán" in name_lower or "champan" in name_lower:
+        return WineType.CAVA.value
+    return None
 
 
 @dataclass
@@ -468,16 +485,39 @@ class MercadonaParser:
 # "Cava brut", "Otros espumosos", "Vinos finos y dulces"...
 _MASYMAS_WINE_CATEGORY = re.compile(r"vino|cava|espumos|champ[aá]n|champagne|d\.\s?o\b|denominaci|generos|jerez|lambrusco", re.IGNORECASE)
 
+# Hiperber files wine under bare "Tinto", "Blanco", "Rosado", plus "Cava y champagne" and
+# "Otros espumosos". Its search also returns "Queso Cava" ("Al corte"), cava glasses
+# ("Bazar"), "Sangrías", "Tintos de verano", and "Otros derivados de base vino" (vermouth,
+# moscatel, PX, alcohol-free tinto de verano); none of those match. "Bodega" is a promo tag
+# that comes with every discounted bottle and says nothing about the product.
+_HIPERBER_WINE_CATEGORY = re.compile(r"^(?:tinto|blanco|rosado)$|cava|champ[aá]n|champagne|espumos", re.IGNORECASE)
+
+
+def _wine_type_from_categories(cat_names: list) -> Optional[str]:
+    """Wine type from store category names ("Tinto", "Vino tinto de mesa", "Cava brut",
+    "Otros espumosos"), first category that says one."""
+    for cat in cat_names:
+        c = cat.lower()
+        if "cava" in c or "champ" in c:
+            return WineType.CAVA.value
+        if "espumos" in c:
+            return WineType.ESPUMOSO.value
+        for word in ("rosado", "blanco", "tinto"):
+            if word in c:
+                return word
+    return None
+
 
 class MasymasParser:
     """
     Parser for tienda.masymas.com
     Regional chain: Valencia, Alicante, Murcia
     Uses Aktios Digital Services platform with REST API.
-    
+    HiperberParser (same platform) reuses all of this through the class attributes below.
+
     API endpoint: /api/rest/V1.0/catalog/searcher/products
     No auth required — public search API.
-    
+
     Product structure:
       catalog.products[].id, .ean, .productData.name, .productData.brand.name,
       .productData.imageURL, .productData.url,
@@ -486,25 +526,31 @@ class MasymasParser:
       .offers[] (promotion details)
       .categories[].name  (e.g. "D.O. Rioja", "Vino tinto de mesa")
     """
-    
+
+    STORE = Store.MASYMAS
+    LABEL = "Masymas"
     BASE_URL = "https://tienda.masymas.com"
-    API_URL = "https://tienda.masymas.com/api/rest/V1.0/catalog/searcher/products"
-    
+    SEARCH_PATH = "/api/rest/V1.0/catalog/searcher/products"
+    WINE_CATEGORY = _MASYMAS_WINE_CATEGORY
+    TYPE_QUERIES: dict = {}   # per-type search text when "vino <type>" finds too little
+
     def __init__(self, postal_code: str = "46001"):
         self.postal_code = postal_code
+        self.api_url = f"{self.BASE_URL}{self.SEARCH_PATH}"
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
             "Accept": "application/json",
             "Accept-Language": "es-ES,es;q=0.9",
-            "Referer": "https://tienda.masymas.com/es",
-            "Origin": "https://tienda.masymas.com",
+            "Referer": f"{self.BASE_URL}/es",
+            "Origin": self.BASE_URL,
         })
-    
+
     def search_wines(self, wine_type: WineType = WineType.TINTO, limit: int = 50, custom_query: str = None) -> list[Wine]:
-        """Search wines by type via Masymas REST API"""
-        query = custom_query if custom_query else f"vino {wine_type.value}"
-        
+        """Search wines by type via the Aktios REST API"""
+        label = self.LABEL
+        query = custom_query or self.TYPE_QUERIES.get(wine_type) or f"vino {wine_type.value}"
+
         params = {
             "q": query,
             "limit": min(limit, 40),  # API max is 40 per request
@@ -512,24 +558,24 @@ class MasymasParser:
             "showProducts": "true",
             "showRecipes": "false",
         }
-        
+
         try:
-            response = self.session.get(self.API_URL, params=params, timeout=15)
-            print(f"🔍 Masymas: status={response.status_code}, url={response.url}")
+            response = self.session.get(self.api_url, params=params, timeout=15)
+            print(f"🔍 {label}: status={response.status_code}, url={response.url}")
             response.raise_for_status()
             data = response.json()
-            
+
             wines = []
             catalog = data.get("catalog", {})
-            
+
             if not isinstance(catalog, dict):
-                print(f"⚠️ Masymas: unexpected catalog type: {type(catalog)}, keys: {list(data.keys()) if isinstance(data, dict) else 'not dict'}")
+                print(f"⚠️ {label}: unexpected catalog type: {type(catalog)}, keys: {list(data.keys()) if isinstance(data, dict) else 'not dict'}")
                 return []
-            
+
             products = catalog.get("products", [])
             total_count = catalog.get("totalCount", 0)
-            print(f"🔍 Masymas: totalCount={total_count}, products in response={len(products)}")
-            
+            print(f"🔍 {label}: totalCount={total_count}, products in response={len(products)}")
+
             for item in products:
                 wine = self._parse_product(item, wine_type)
                 if wine:
@@ -545,20 +591,20 @@ class MasymasParser:
                         if isinstance(p, dict) and p.get("id") == "PRICE":
                             v = p.get("value", {})
                             price_val = v.get("centAmount", 0) if isinstance(v, dict) else 0
-                    print(f"⚠️ Masymas: skipped product id={pid} name='{pname}' price={price_val}")
-            
-            print(f"✅ Masymas: {len(wines)} wines (from {len(products)} products)")
+                    print(f"⚠️ {label}: skipped product id={pid} name='{pname}' price={price_val}")
+
+            print(f"✅ {label}: {len(wines)} wines (from {len(products)} products)")
             return wines
-            
+
         except requests.RequestException as e:
-            print(f"❌ Masymas API error: {e}")
+            print(f"❌ {label} API error: {e}")
             return []
         except Exception as e:
-            print(f"❌ Masymas parsing error: {e}")
+            print(f"❌ {label} parsing error: {e}")
             return []
-    
+
     def _parse_product(self, item: dict, search_type: WineType) -> Optional[Wine]:
-        """Parse Masymas API product into Wine object"""
+        """Parse an Aktios API product into a Wine object"""
         try:
             product_id = str(item.get("id", ""))
             ean = str(item.get("ean", "")) or None
@@ -581,9 +627,10 @@ class MasymasParser:
             
             price = 0.0
             price_per_liter = 0.0
+            offer_price = 0.0
             discount_price = None
             discount_percent = None
-            
+
             for p in prices:
                 if not isinstance(p, dict):
                     continue
@@ -591,33 +638,36 @@ class MasymasParser:
                 value = p.get("value", {})
                 if not isinstance(value, dict):
                     continue
-                    
+
                 if pid == "PRICE":
                     price = float(value.get("centAmount", 0) or 0)
                     price_per_liter = float(value.get("centUnitAmount", 0) or 0)
                 elif pid == "OFFER_PRICE":
-                    discount_price = float(value.get("centAmount", 0) or 0)
-            
+                    offer_price = float(value.get("centAmount", 0) or 0)
+
             if price == 0:
                 return None
-            
-            # Calculate discount percent
-            if discount_price and discount_price > 0 and price > discount_price:
-                discount_percent = int((1 - discount_price / price) * 100)
-            
+
+            # Discount: only an offer price below the regular one. An OFFER_PRICE equal to
+            # PRICE used to come through as a "discount" with no percent.
+            if 0 < offer_price < price:
+                discount_price = offer_price
+                discount_percent = int((1 - offer_price / price) * 100)
+
             # URL and image
             product_url = product_data.get("url", "")
             if not product_url:
                 product_url = f"{self.BASE_URL}/es/p/{product_id}"
-            
+
             image_url = product_data.get("imageURL", "")
-            
-            # Masymas full-text search matches any word of the query: "vino ecologico" also
+
+            # Aktios full-text search matches any word of the query: "vino ecologico" also
             # brings organic eggs, oat drinks, baby food and beef, which then landed in the
             # catalogue as red wine. Trust the product's category; keep products without one.
             categories = item.get("categories", [])
             cat_names = [c.get("name", "") for c in categories if isinstance(c, dict)]
-            if cat_names and not any(_MASYMAS_WINE_CATEGORY.search(c) for c in cat_names):
+            wine_cats = [c for c in cat_names if self.WINE_CATEGORY.search(c)]
+            if cat_names and not wine_cats:
                 return None
 
             # Region from categories
@@ -633,18 +683,19 @@ class MasymasParser:
             if not region:
                 region = self._extract_region(name)
             
-            # Wine type from name or search context
-            wine_type = self._extract_wine_type(name)
-            if not wine_type:
-                wine_type = search_type.value
-            
+            # Wine type from the name, then the wine category, then the search. The search
+            # type alone is a guess: premium queries ("albariño rias baixas") run as "tinto".
+            wine_type = (self._extract_wine_type(name)
+                         or _wine_type_from_categories(wine_cats)
+                         or search_type.value)
+
             return Wine(
-                id=f"masymas_{product_id}",
+                id=f"{self.STORE.value}_{product_id}",
                 name=name,
                 brand=brand,
                 price=price,
                 price_per_liter=price_per_liter,
-                store=Store.MASYMAS.value,
+                store=self.STORE.value,
                 url=product_url,
                 image_url=image_url or None,
                 ean=ean,
@@ -654,7 +705,7 @@ class MasymasParser:
                 discount_percent=discount_percent,
             )
         except Exception as e:
-            print(f"Error parsing Masymas product: {e}")
+            print(f"Error parsing {self.LABEL} product: {e}")
             return None
     
     def _extract_region(self, name: str) -> Optional[str]:
@@ -688,226 +739,233 @@ class MasymasParser:
         return None
 
 
-class DIAParser:
+class HiperberParser(MasymasParser):
     """
-    Parser for dia.es
-    National chain across Spain
-    
-    Uses server-side rendered HTML with data-test-id attributes.
-    Search endpoint: /search?q=vino+tinto
-    
-    Product data extracted from HTML:
-      data-test-id="search-product-card-name" — name + href (includes product ID)
-      data-test-id="search-product-card-image" — image src
-      data-test-id="search-product-card-unit-price" — price (e.g. "4,72 €")
-      data-test-id="search-product-card-kilo-price" — per-liter price (e.g. "(6,29 €/LITRO)")
-      data-test-id="product-special-offer-discount-percentage-strikethrough-price" — original price
-      data-test-id="product-special-offer-discount-percentage-discount" — discount (e.g. "25% dto.")
+    Parser for tienda.hiperber.com
+    Regional chain: Alicante, Murcia, Valencia
+    Same Aktios platform and JSON as Masymas (PRICE / OFFER_PRICE, dated offers[], EAN,
+    images, categories); only the domain, store id and wine categories differ.
     """
-    
-    BASE_URL = "https://www.dia.es"
-    
+
+    STORE = Store.HIPERBER
+    LABEL = "Hiperber"
+    BASE_URL = "https://tienda.hiperber.com"
+    WINE_CATEGORY = _HIPERBER_WINE_CATEGORY
+    # "vino cava" finds 1 product at Hiperber, "cava" finds the cava shelf
+    TYPE_QUERIES = {WineType.CAVA: "cava"}
+
+
+# Alcampo categoryPath: ["Bebidas", "Vino Tinto", "Vinos D.O. Ca. Rioja", "Vino Crianza"], or a
+# promo path for wines in the leaflet: ["Folletos y Promociones", "Los brindis que nos gustan",
+# "Vinos tintos"], ["Campañas", "Producto Local La Rioja", "Bodega y Bebidas"].
+_ALCAMPO_WINE_SEGMENT = re.compile(r"vino|cava|champ[aá]n|champagne|espumos", re.IGNORECASE)
+_ALCAMPO_NOT_WINE_LEAF = re.compile(r"sidra|sangr[ií]a|licor|cervez|vermut|vermouth", re.IGNORECASE)
+_ALCAMPO_WINE_NAME = re.compile(r"\b(?:vino|vinho|cava|champagne|champ[aá]n|espumoso|frizzante|lambrusco)\b", re.IGNORECASE)
+# Gift boxes are priced per box of 2-3 bottles (+ glasses); cooking wine is not for the table.
+_ALCAMPO_SKIP_NAME = re.compile(r"\bes(?:c)?tuche|\blotes?\b|para cocinar", re.IGNORECASE)
+_VOLUME = re.compile(r"(?:(\d+)\s*x\s*)?(\d+(?:[.,]\d+)?)\s*(ml|cl|l)\b", re.IGNORECASE)
+_REGIONS = [
+    "Rioja", "Ribera del Duero", "Rueda", "Rías Baixas", "Ribeiro", "Valdeorras",
+    "Bierzo", "Priorat", "Penedès", "Jumilla", "Toro", "Navarra", "La Mancha",
+    "Valdepeñas", "Utiel-Requena", "Cariñena", "Somontano", "Campo de Borja",
+    "Yecla", "Cigales", "Alicante", "Valencia",
+]
+
+
+def _fold(text: str) -> str:
+    """Lowercase without accents: "Rias Baixas" must find "Rías Baixas"."""
+    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn")
+
+
+def _region_from_text(text: str) -> Optional[str]:
+    folded = _fold(text)
+    for region in _REGIONS:
+        if _fold(region) in folded:
+            return region
+    return None
+
+
+def _litres(text: str) -> Optional[float]:
+    """Bottle volume from "botella de 75 cl.", "brik 1 l.", "3 x 200 ml.", "750ml"."""
+    found = None
+    for m in _VOLUME.finditer(text or ""):
+        found = m   # the last one: "Vino ... 75 cl" names the size at the end
+    if not found:
+        return None
+    count = int(found.group(1) or 1)
+    amount = float(found.group(2).replace(",", "."))
+    litres = amount / {"ml": 1000, "cl": 100, "l": 1}[found.group(3).lower()]
+    return count * litres if 0 < count * litres <= 10 else None
+
+
+class AlcampoBlocked(Exception):
+    pass
+
+
+# The site sits behind AWS WAF. After a block or challenge, leave it alone for a while: the
+# catalogue keeps the last Alcampo wines for STORE_CARRYOVER_SECONDS in main.py anyway.
+_ALCAMPO_COOLDOWN_SECONDS = 2 * 3600
+_alcampo_blocked_until = 0.0
+
+
+class AlcampoParser:
+    """
+    Parser for www.compraonline.alcampo.es (Alcampo online, all Spain)
+    Ocado-platform JSON search, public, no login:
+      GET /api/webproductpagews/v6/product-pages/search?q=..&tag=web&maxPageSize=N&maxProductsToDecorate=N
+    Products are productGroups[].decoratedProducts[]: retailerProductId, name, brand,
+      price.amount        what the shopper pays now
+      promoPrice.amount   only on a straight price cut; price is then the regular price
+      unitPrice           {price.amount, unitName: EACH | PER_LITRE | PER_100ML}
+      promotions[]        texts: "2x1 (19/11/26_31/12/26)", "Producto en Folleto (...)",
+                          "Club Alcampo 25% dto acumulado en tu tarjeta" -- none of these is a
+                          lower shelf price, so they are not discounts here
+      images[], categoryPath[], available
+    One page holds up to 300 products, so each query is one request (no nextPageToken
+    paging): 4 types + 10 premium queries = 14 requests per refresh, one at a time,
+    capped at MAX_REQUESTS.
+
+    Bot protection: the site is behind AWS WAF. This client sends no cookies, no tokens and no
+    browser disguise. A 403/405/429, a WAF challenge, or a non-JSON answer stops Alcampo for
+    the rest of the refresh and for _ALCAMPO_COOLDOWN_SECONDS, and is logged.
+    """
+
+    SITE_URL = "https://www.compraonline.alcampo.es"
+    API_URL = SITE_URL + "/api/webproductpagews/v6/product-pages/search"
+    MAX_PAGE_SIZE = 300
+    MAX_REQUESTS = 15
+    TYPE_QUERIES = {WineType.CAVA: "cava"}   # "vino cava" finds 4 products, "cava" the shelf
+
     def __init__(self, postal_code: str = "46001"):
-        self.postal_code = postal_code
+        self.postal_code = postal_code   # prices are the site's default (visitor) prices
         self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "es-ES,es;q=0.9",
-        })
-    
+        self.session.headers.update({"Accept": "application/json"})
+        self.session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+        self.requests_made = 0
+        self._blocked = False
+        self._lock = threading.Lock()
+
     def search_wines(self, wine_type: WineType = WineType.TINTO, limit: int = 50, custom_query: str = None) -> list[Wine]:
-        """Search wines by scraping DIA search results page"""
+        query = custom_query or self.TYPE_QUERIES.get(wine_type) or f"vino {wine_type.value}"
+        size = max(1, min(limit, self.MAX_PAGE_SIZE))
         try:
-            from bs4 import BeautifulSoup
-        except ImportError:
-            print("❌ DIA: beautifulsoup4 not installed, run: pip install beautifulsoup4")
+            data = self._get(query, size)
+        except AlcampoBlocked:
             return []
-        
-        query = custom_query if custom_query else f"vino {wine_type.value}"
-        url = f"{self.BASE_URL}/search"
-        params = {"q": query}
-        
-        try:
-            response = self.session.get(url, params=params, timeout=15)
-            response.raise_for_status()
-            
-            soup = BeautifulSoup(response.text, "html.parser")
-            wines = []
-            
-            # Find all product list items
-            items = soup.select('[data-test-id="search-product-card-list-item"]')
-            
-            for item in items[:limit]:
-                wine = self._parse_card(item, wine_type)
-                if wine:
-                    wines.append(wine)
-            
-            print(f"✅ DIA: {len(wines)} wines (from {len(items)} cards)")
-            return wines
-            
         except requests.RequestException as e:
-            print(f"❌ DIA scraping error: {e}")
+            print(f"❌ Alcampo API error: {e}")
             return []
-        except Exception as e:
-            print(f"❌ DIA parsing error: {e}")
+        except ValueError as e:
+            print(f"❌ Alcampo: bad JSON for '{query}': {e}")
             return []
-    
-    def _parse_card(self, item, search_type: WineType) -> Optional[Wine]:
-        """Parse a DIA product card HTML element into Wine object"""
+        if data is None:
+            return []
+
+        products, seen = [], set()
+        for group in data.get("productGroups") or []:
+            for p in group.get("decoratedProducts") or []:
+                pid = p.get("retailerProductId") if isinstance(p, dict) else None
+                if pid and pid not in seen:
+                    seen.add(pid)
+                    products.append(p)
+        wines = [w for w in (self._parse_product(p, wine_type) for p in products) if w]
+        print(f"✅ Alcampo: {len(wines)} wines (from {len(products)} products) for '{query}'")
+        return wines
+
+    def _get(self, query: str, size: int) -> Optional[dict]:
+        """One search request, or None when out of budget / cooling down; raises
+        AlcampoBlocked on a block or challenge."""
+        global _alcampo_blocked_until
+        with self._lock:   # one request at a time
+            if self._blocked or time.time() < _alcampo_blocked_until:
+                raise AlcampoBlocked()
+            if self.requests_made >= self.MAX_REQUESTS:
+                print(f"⚠️ Alcampo: request budget ({self.MAX_REQUESTS}) spent, skipping '{query}'")
+                return None
+            self.requests_made += 1
+            response = self.session.get(self.API_URL, timeout=20, params={
+                "q": query, "tag": "web", "maxPageSize": size, "maxProductsToDecorate": size,
+            })
+            waf = response.headers.get("x-amzn-waf-action")
+            content_type = response.headers.get("content-type", "")
+            if response.status_code in (403, 405, 429) or waf or "json" not in content_type:
+                self._blocked = True
+                _alcampo_blocked_until = time.time() + _ALCAMPO_COOLDOWN_SECONDS
+                print(f"⛔ Alcampo blocked us (HTTP {response.status_code}, waf={waf}, "
+                      f"type={content_type}); no Alcampo requests for {_ALCAMPO_COOLDOWN_SECONDS // 3600} h")
+                raise AlcampoBlocked()
+            response.raise_for_status()
+            return response.json()
+
+    def _parse_product(self, p: dict, search_type: WineType) -> Optional[Wine]:
         try:
-            # Name and URL
-            name_el = item.select_one('[data-test-id="search-product-card-name"]')
-            if not name_el:
+            product_id = str(p.get("retailerProductId") or "")
+            name = " ".join(str(p.get("name") or "").split())
+            if not product_id or not name or p.get("available") is False:
                 return None
-            
-            name = name_el.get_text(strip=True)
-            href = name_el.get("href", "")
-            
-            if not name:
+
+            # Wine only. The category path names the shelf, or a leaflet/campaign whose
+            # last segment is "Bodega" / "Bodega y Bebidas": then the name has to say wine.
+            path = [str(c) for c in (p.get("categoryPath") or [])]
+            wine_path = any(_ALCAMPO_WINE_SEGMENT.search(c) for c in path)
+            if not wine_path and not (any("bodega" in c.lower() for c in path) and _ALCAMPO_WINE_NAME.search(name)):
                 return None
-            
-            # Extract product ID from href: /cervezas.../p/112887
-            product_id = ""
-            if "/p/" in href:
-                product_id = href.split("/p/")[-1].strip("/")
-            
-            product_url = f"{self.BASE_URL}{href}" if href.startswith("/") else href
-            
-            # Image
-            img_el = item.select_one('[data-test-id="search-product-card-image"]')
-            image_url = None
-            if img_el:
-                img_src = img_el.get("src", "")
-                if img_src and img_src.startswith("/"):
-                    image_url = f"{self.BASE_URL}{img_src}"
-                elif img_src:
-                    image_url = img_src
-            
-            # Price
-            price_el = item.select_one('[data-test-id="search-product-card-unit-price"]')
-            price = self._parse_price(price_el.get_text(strip=True) if price_el else "")
-            
-            if price == 0:
+            if path and _ALCAMPO_NOT_WINE_LEAF.search(path[-1]) and not _ALCAMPO_WINE_SEGMENT.search(path[-1]):
+                return None   # "Sidras", "Sangrías"
+            if _ALCAMPO_SKIP_NAME.search(name):
                 return None
-            
-            # Per-liter price
-            kilo_el = item.select_one('[data-test-id="search-product-card-kilo-price"]')
-            price_per_liter = 0.0
-            if kilo_el:
-                kilo_text = kilo_el.get_text(strip=True)
-                # Format: "(6,29 €/LITRO)" or "(8,40 €/KG)"
-                price_per_liter = self._parse_price(kilo_text)
-            
-            # Discount info
-            discount_price = None
-            discount_percent = None
-            
-            strike_el = item.select_one('[data-test-id="product-special-offer-discount-percentage-strikethrough-price"]')
-            discount_el = item.select_one('[data-test-id="product-special-offer-discount-percentage-discount"]')
-            
-            if strike_el and discount_el:
-                original_price = self._parse_price(strike_el.get_text(strip=True))
-                if original_price > 0 and original_price > price:
-                    discount_price = price
-                    price = original_price  # original price becomes the main price
-                    discount_text = discount_el.get_text(strip=True)
-                    # Format: "25% dto."
-                    import re
-                    pct_match = re.search(r'(\d+)%', discount_text)
-                    if pct_match:
-                        discount_percent = int(pct_match.group(1))
-                    else:
-                        discount_percent = int((1 - discount_price / price) * 100)
-            
-            # Extract region and wine type from name
-            region = self._extract_region(name)
-            wine_type = self._extract_wine_type(name)
-            if not wine_type:
-                wine_type = search_type.value
-            
-            # Extract brand from name (first part before D.O. or type keywords)
-            brand = self._extract_brand(name)
-            
+
+            price = float((p.get("price") or {}).get("amount") or 0)
+            if price <= 0:
+                return None
+            promo = float((p.get("promoPrice") or {}).get("amount") or 0)
+            discount_price = discount_percent = None
+            if 0 < promo < price:
+                discount_price = promo
+                discount_percent = int((1 - promo / price) * 100)
+
+            unit = p.get("unitPrice") or {}
+            unit_amount = float((unit.get("price") or {}).get("amount") or 0)
+            unit_name = unit.get("unitName")
+            if unit_name == "PER_LITRE" and unit_amount > 0:
+                price_per_liter = unit_amount
+            elif unit_name == "PER_100ML" and unit_amount > 0:
+                price_per_liter = unit_amount * 10
+            else:
+                litres = _litres(p.get("packSizeDescription") or "") or _litres(name) or 0.75
+                price_per_liter = price / litres
+            price_per_liter = round(price_per_liter, 2)
+
+            images = p.get("images") or []
+            image_url = (images[0].get("src") if images and isinstance(images[0], dict) else None) \
+                or (p.get("image") or {}).get("src") or None
+
+            region = _region_from_text(name)
+            if not region:
+                for seg in path:   # "Vinos D.O. Ca. Rioja", "D.O. Valdepeñas"; not "Rueda y otras D.O.s ..."
+                    if re.match(r"(?:vinos\s+)?d\.\s?o\.(?:\s?ca\.)?\s", seg, re.IGNORECASE):
+                        region = _region_from_text(seg)
+                        if region:
+                            break
+
             return Wine(
-                id=f"dia_{product_id}",
+                id=f"alcampo_{product_id}",
                 name=name,
-                brand=brand,
+                brand=str(p.get("brand") or ""),
                 price=price,
                 price_per_liter=price_per_liter,
-                store=Store.DIA.value,
-                url=product_url,
+                store="alcampo",  # not a Store member: Alcampo is off (AWS WAF blocks non-browser clients)
+                url=f"{self.SITE_URL}/products/{product_id}",   # 301 to the slug URL
                 image_url=image_url,
                 ean=None,
                 region=region,
-                wine_type=wine_type,
+                wine_type=_wine_type_from_name(name) or search_type.value,
                 discount_price=discount_price,
                 discount_percent=discount_percent,
             )
         except Exception as e:
-            print(f"Error parsing DIA card: {e}")
+            print(f"Error parsing Alcampo product: {e}")
             return None
-    
-    def _parse_price(self, text: str) -> float:
-        """Parse Spanish price format: '4,72 €' -> 4.72"""
-        import re
-        match = re.search(r'(\d+[.,]\d+)', text)
-        if match:
-            return float(match.group(1).replace(",", "."))
-        match = re.search(r'(\d+)', text)
-        if match:
-            return float(match.group(1))
-        return 0.0
-    
-    def _extract_region(self, name: str) -> Optional[str]:
-        """Extract DO region from wine name"""
-        regions = [
-            "Rioja", "Ribera del Duero", "Rueda", "Rías Baixas",
-            "Priorat", "Penedès", "Jumilla", "Toro", "Navarra",
-            "La Mancha", "Valdepeñas", "Utiel-Requena", "Cariñena",
-            "Somontano", "Campo de Borja", "Bierzo", "Yecla",
-            "Valdeorras", "Castilla La Mancha", "Valencia", "Alicante",
-        ]
-        name_lower = name.lower()
-        for region in regions:
-            if region.lower() in name_lower:
-                return region
-        # Check for "D.O." pattern
-        import re
-        do_match = re.search(r'D\.O\.?\s+([A-Za-záéíóúñÁÉÍÓÚÑ\s]+?)(?:\s+(?:botella|brik|bag|pack)|$)', name)
-        if do_match:
-            return do_match.group(1).strip()
-        return None
-    
-    def _extract_wine_type(self, name: str) -> Optional[str]:
-        """Extract wine type from name"""
-        name_lower = name.lower()
-        if "tinto" in name_lower:
-            return WineType.TINTO.value
-        elif "blanco" in name_lower:
-            return WineType.BLANCO.value
-        elif "rosado" in name_lower:
-            return WineType.ROSADO.value
-        elif "cava" in name_lower:
-            return WineType.CAVA.value
-        elif "espumoso" in name_lower:
-            return WineType.ESPUMOSO.value
-        return None
-    
-    def _extract_brand(self, name: str) -> str:
-        """Extract brand from DIA wine name
-        Typical format: 'Vino tinto crianza D.O. Rioja Campo viejo botella 75 cl'
-        Brand is usually after the region/type: 'Campo viejo'
-        """
-        import re
-        # Remove volume info at the end
-        clean = re.sub(r'\s*(botella|brik|bag|pack)\s+\d+.*$', '', name, flags=re.IGNORECASE)
-        # Remove D.O. + region
-        clean = re.sub(r'D\.O\.?\s+[A-Za-záéíóúñÁÉÍÓÚÑ\s]+?(?=\s+[A-Z]|\s*$)', '', clean)
-        # Remove wine type descriptors at the beginning
-        clean = re.sub(r'^Vino\s+(tinto|blanco|rosado|espumoso)\s*(crianza|reserva|gran reserva|joven|roble)?\s*', '', clean, flags=re.IGNORECASE)
-        brand = clean.strip()
-        return brand if brand else name.split()[0] if name else "DIA"
 
 
 class CondisParser:
@@ -1362,10 +1420,14 @@ class WineAggregator:
         self.consum = ConsumParser(postal_code)
         self.mercadona = MercadonaParser()  # TODO: postal_code -> warehouse mapping
         self.masymas = MasymasParser(postal_code)
-        self.dia = DIAParser(postal_code)
         self.condis = CondisParser(postal_code)
         self.froiz = FroizParser(postal_code)
-        self._parsers = [self.consum, self.mercadona, self.masymas, self.dia, self.condis, self.froiz]
+        self.hiperber = HiperberParser(postal_code)
+        # AlcampoParser is kept but not registered: Alcampo's search API sits behind AWS WAF,
+        # which blocks clients that don't present themselves as a browser, and we don't
+        # disguise the server (decided 2026-12-16). Re-add it here only with real access.
+        self._parsers = [self.consum, self.mercadona, self.masymas, self.condis, self.froiz,
+                         self.hiperber]
     
     def search_all(self, wine_type: WineType = WineType.TINTO, limit_per_store: int = 20) -> list[Wine]:
         """Search wines across all stores IN PARALLEL"""
@@ -1380,7 +1442,7 @@ class WineAggregator:
                 return []
         
         # Fetch all stores simultaneously
-        for wines in _run_parallel(fetch_store, [(p,) for p in self._parsers], 6, 20, "search_all"):
+        for wines in _run_parallel(fetch_store, [(p,) for p in self._parsers], len(self._parsers), 20, "search_all"):
             all_wines.extend(wines)
 
         return all_wines
