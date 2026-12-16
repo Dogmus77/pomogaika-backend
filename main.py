@@ -34,7 +34,7 @@ app = FastAPI(
 # Content API routers (articles, events, experts, admin)
 app.include_router(admin_router)
 app.include_router(public_router)
-app.include_router(ai_router)          # /ask, /pairings (2.3.0)
+app.include_router(ai_router)          # /ask, /pairings (2.3.0), /scan (2.4.0)
 
 app.add_middleware(
     CORSMiddleware,
@@ -274,6 +274,18 @@ async def get_wines(postal_code: str = "46001") -> list[WineResponse]:
     wine_cache["is_loading"] = True
     await _refresh_wines(postal_code)
     return wine_cache["wines"]
+
+
+async def _catalogue_for_routers() -> list[WineResponse]:
+    """The whole cached catalogue for routers that can't import this module (POST /scan
+    in ai_routes.py). Waits for the warm-up like /search does."""
+    try:
+        await asyncio.wait_for(cache_ready.wait(), timeout=90)
+    except asyncio.TimeoutError:
+        pass
+    return await get_wines()
+
+app.state.wine_catalogue = _catalogue_for_routers
 
 
 # === Endpoints ===
