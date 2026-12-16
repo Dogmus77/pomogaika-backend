@@ -36,7 +36,7 @@ app = FastAPI(
 # Content API routers (articles, events, experts, admin)
 app.include_router(admin_router)
 app.include_router(public_router)
-app.include_router(ai_router)          # /ask, /pairings (2.3.0)
+app.include_router(ai_router)          # /ask, /pairings (2.3.0), /scan (2.4.0)
 app.include_router(prices.router)      # /favorites/sync, /deals (2.4.0)
 app.include_router(price_alerts.admin_router)  # /admin/jobs/price-drops (2.4.0)
 
@@ -311,6 +311,17 @@ STORES_PARAM_DOC = ("Comma-separated store ids the user has enabled: " + ", ".jo
                     + ". Absent: the 2.3 set (without hiperber).")
 
 prices.bind_catalogue(get_wines=get_wines, wine_cache=wine_cache, cache_ready=cache_ready)
+
+async def _catalogue_for_routers() -> list[WineResponse]:
+    """The whole cached catalogue for routers that can't import this module (POST /scan
+    in ai_routes.py). Waits for the warm-up like /search does."""
+    try:
+        await asyncio.wait_for(cache_ready.wait(), timeout=90)
+    except asyncio.TimeoutError:
+        pass
+    return await get_wines()
+
+app.state.wine_catalogue = _catalogue_for_routers
 
 
 # === Endpoints ===

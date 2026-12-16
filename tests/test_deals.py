@@ -44,11 +44,11 @@ def test_only_promotions_best_discount_first_then_cheaper(client, catalogue):
 def test_stores_param(client, catalogue):
     catalogue.set([wine("consum_1", 10, 8), wine("masymas_2", 10, 8), wine("dia_3", 10, 5),
                    wine("hiperber_4", 10, 7), wine("alcampo_5", 10, 9)])
-    assert set(ids(client.get("/deals"))) == {"consum_1", "masymas_2", "hiperber_4", "alcampo_5"}
+    assert set(ids(client.get("/deals"))) == {"consum_1", "masymas_2", "hiperber_4"}  # alcampo: not in 2.4
     assert set(ids(client.get("/deals?stores=consum,masymas"))) == {"consum_1", "masymas_2"}
     assert set(ids(client.get("/deals?stores=CONSUM, hiperber"))) == {"consum_1", "hiperber_4"}
     assert ids(client.get("/deals?stores=dia")) == []          # not a 2.4 store
-    assert len(ids(client.get("/deals?stores="))) == 4         # empty = absent
+    assert len(ids(client.get("/deals?stores="))) == 3         # empty = absent
 
 
 def test_wine_type_filter(client, catalogue):
