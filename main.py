@@ -24,6 +24,8 @@ from wine_parser import WineAggregator, WineType, Wine as ParserWine
 from content_routes import admin_router, public_router
 from ai_routes import router as ai_router
 from auth import require_admin
+import prices          # 2.4: catalogue snapshot, /favorites/sync, /deals
+import price_alerts    # 2.4: daily price-drop push
 
 app = FastAPI(
     title="Pomogaika Wine API",
@@ -35,6 +37,8 @@ app = FastAPI(
 app.include_router(admin_router)
 app.include_router(public_router)
 app.include_router(ai_router)          # /ask, /pairings (2.3.0)
+app.include_router(prices.router)      # /favorites/sync, /deals (2.4.0)
+app.include_router(price_alerts.admin_router)  # /admin/jobs/price-drops (2.4.0)
 
 app.add_middleware(
     CORSMiddleware,
@@ -66,6 +70,7 @@ async def startup_warmup():
     """Pre-warm wine cache on server start"""
     print("🚀 Starting cache warmup...")
     asyncio.create_task(_warmup_cache())
+    price_alerts.start_price_drop_scheduler()
 
 
 async def _warmup_cache():
@@ -244,6 +249,7 @@ async def _refresh_wines(postal_code: str) -> None:
             wine_cache["wines"] = wines
             wine_cache["last_update"] = now
             print(f"\u2705 Cache updated: {len(wines)} wines ({len(fresh)} fresh)")
+            prices.schedule_snapshot(fresh)   # background write to Supabase, never raises
         else:
             print("\u274C Refresh returned no wines, keeping the previous cache")
     except Exception as e:
@@ -274,6 +280,9 @@ async def get_wines(postal_code: str = "46001") -> list[WineResponse]:
     wine_cache["is_loading"] = True
     await _refresh_wines(postal_code)
     return wine_cache["wines"]
+
+
+prices.bind_catalogue(get_wines=get_wines, wine_cache=wine_cache, cache_ready=cache_ready)
 
 
 # === Endpoints ===
