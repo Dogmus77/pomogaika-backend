@@ -179,7 +179,11 @@ def fetch_wines_sync(postal_code: str = "46001") -> list[ParserWine]:
     # Drinks shelved next to wine, matched as whole words: DIA returned cider for "cava"
     # (it showed up first under party -> sparkling), and grape must and an alcohol-free
     # "tinto" soft drink came back as red wine.
-    _EXCLUDE_WORDS = re.compile(r"\b(sidra|cider|mosto|bebida)\b", re.IGNORECASE)
+    # 2.4: a wine pastry ("Rosco de vino"), plastic cava glasses, sangría, cooking wine and
+    # a ready meal "en salsa de vino" were in the live catalogue (2026-12-16).
+    _EXCLUDE_WORDS = re.compile(
+        r"\b(sidra|cider|mosto|bebida|roscos?|copas|sangr[ií]a)\b"
+        r"|para cocinar|listo para comer|en salsa de", re.IGNORECASE)
     all_wines = [
         w for w in all_wines
         if not any(kw in w.name.lower() for kw in _EXCLUDE_KEYWORDS)
