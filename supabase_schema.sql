@@ -249,3 +249,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.price_history      TO service_rol
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.device_favorites   TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.app_state          TO service_role;
 GRANT USAGE, SELECT ON SEQUENCE public.price_history_id_seq       TO service_role;
+
+-- Row Level Security on, no policies (service_role bypasses RLS).
+ALTER TABLE public.catalog_prices   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.price_history    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.device_favorites ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.app_state        ENABLE ROW LEVEL SECURITY;
