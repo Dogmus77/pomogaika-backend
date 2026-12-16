@@ -47,8 +47,9 @@ CREATE INDEX IF NOT EXISTS idx_price_history_wine_seen ON public.price_history (
 
 -- 3. Each device's favorites, fully replaced by POST /favorites/sync.
 --    reference_price: the price-drop push fires when the current price is <= 95% of it.
---    It starts at the price the app showed (price_seen), moves up when the price
---    rises, and is set to the notified price after a push.
+--    It starts at today's catalogue price (price_seen only when the wine isn't in the
+--    catalogue), moves up when the price rises, and is set to the notified price after
+--    a push.
 CREATE TABLE IF NOT EXISTS public.device_favorites (
     device_id           TEXT NOT NULL,
     wine_id             TEXT NOT NULL,
@@ -79,3 +80,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.price_history    TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.device_favorites TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.app_state        TO service_role;
 GRANT USAGE, SELECT ON SEQUENCE public.price_history_id_seq     TO service_role;
+
+-- 7. Row Level Security on, no policies: service_role (the backend) bypasses RLS, and
+--    anon/authenticated could read nothing even if a grant were added by mistake.
+ALTER TABLE public.catalog_prices   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.price_history    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.device_favorites ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.app_state        ENABLE ROW LEVEL SECURITY;
