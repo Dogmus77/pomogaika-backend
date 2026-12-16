@@ -2,7 +2,7 @@
 
 ## What is this
 
-Python/FastAPI backend for Pomogaika wine recommendation app. Parses real-time wine data from 7 Spanish supermarket chains (Mercadona, Consum, Masymas, Condis, Froiz, Hiperber, Alcampo) and provides AI sommelier recommendations. DIA was removed in 2.4 (dia.es blocks automated access).
+Python/FastAPI backend for Pomogaika wine recommendation app. Parses real-time wine data from 6 Spanish supermarket chains (Mercadona, Consum, Masymas, Condis, Froiz, Hiperber) and provides AI sommelier recommendations. DIA was removed in 2.4 (dia.es blocks automated access).
 
 **Production URL:** https://pomogaika-api.onrender.com
 **Privacy policy:** https://pomogaika.info/privacy-policy.html
@@ -21,7 +21,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 |---|---|
 | `main.py` | FastAPI server — endpoints, caching, wine fetching, localized expert notes |
 | `sommelier.py` | Sommelier engine — pairing matrix (dish + cooking + cuisine → wine style/grapes/regions) |
-| `wine_parser.py` | Store parsers: ConsumParser, MercadonaParser, MasymasParser (+ HiperberParser, same Aktios platform), CondisParser, FroizParser, AlcampoParser, WineAggregator |
+| `wine_parser.py` | Store parsers: ConsumParser, MercadonaParser, MasymasParser (+ HiperberParser, same Aktios platform), CondisParser, FroizParser, AlcampoParser (not registered), WineAggregator |
 | `render.yaml` | Render.com blueprint (Frankfurt, Python 3.11). Its `plan: free` is stale: the live service is on a paid plan set in the dashboard |
 | `requirements.txt` | fastapi, uvicorn, requests, pydantic, httpx |
 | `Procfile` | `uvicorn main:app` for Render |
@@ -37,7 +37,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 | `GET /debug/store/{name}` | Debug individual store parser (admin JWT) | — |
 
 `stores` = comma-separated store ids the app has enabled (apps ≥ 2.4 always send it).
-Absent: the 2.3 set (mercadona, consum, masymas, condis, froiz), never hiperber/alcampo,
+Absent: the 2.3 set (mercadona, consum, masymas, condis, froiz), never hiperber,
 so 2.3.x apps don't get wines they can't show. Unknown ids are ignored; none known → 422.
 See `docs/api-contract-2.4.0.md` §1 and `parse_stores()` in `main.py`.
 
@@ -72,7 +72,7 @@ See `docs/api-contract-2.4.0.md` §1 and `parse_stores()` in `main.py`.
 | Condis | `condis` | Cataluña | Empathy.co search |
 | Froiz | `froiz` | Galicia, Castilla y León | `servicios.froiz.com` REST |
 | Hiperber | `hiperber` | Alicante, Murcia, Valencia | Aktios REST (`tienda.hiperber.com`), new in 2.4 |
-| Alcampo | `alcampo` | All Spain | Ocado search API, new in 2.4, behind AWS WAF |
+| (Alcampo) | — | — | parser kept but NOT registered: AWS WAF blocks non-browser clients; we don't disguise the server |
 
 Alcampo: ≤ 15 requests per refresh (14 used), one at a time, no cookies/tokens/browser
 disguise. A 403/405/429, WAF challenge or non-JSON answer stops it for 2 h and is logged.

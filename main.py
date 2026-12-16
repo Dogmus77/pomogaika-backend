@@ -24,6 +24,8 @@ from wine_parser import WineAggregator, WineType, Store, Wine as ParserWine
 from content_routes import admin_router, public_router
 from ai_routes import router as ai_router
 from auth import require_admin
+import prices          # 2.4: catalogue snapshot, /favorites/sync, /deals
+import price_alerts    # 2.4: daily price-drop push
 
 app = FastAPI(
     title="Pomogaika Wine API",
@@ -35,6 +37,8 @@ app = FastAPI(
 app.include_router(admin_router)
 app.include_router(public_router)
 app.include_router(ai_router)          # /ask, /pairings (2.3.0)
+app.include_router(prices.router)      # /favorites/sync, /deals (2.4.0)
+app.include_router(price_alerts.admin_router)  # /admin/jobs/price-drops (2.4.0)
 
 app.add_middleware(
     CORSMiddleware,
@@ -66,6 +70,7 @@ async def startup_warmup():
     """Pre-warm wine cache on server start"""
     print("🚀 Starting cache warmup...")
     asyncio.create_task(_warmup_cache())
+    price_alerts.start_price_drop_scheduler()
 
 
 async def _warmup_cache():
@@ -244,6 +249,7 @@ async def _refresh_wines(postal_code: str) -> None:
             wine_cache["wines"] = wines
             wine_cache["last_update"] = now
             print(f"\u2705 Cache updated: {len(wines)} wines ({len(fresh)} fresh)")
+            prices.schedule_snapshot(fresh)   # background write to Supabase, never raises
         else:
             print("\u274C Refresh returned no wines, keeping the previous cache")
     except Exception as e:
@@ -278,11 +284,11 @@ async def get_wines(postal_code: str = "46001") -> list[WineResponse]:
 
 # === Stores ===
 
-# Store ids in 2.4: mercadona, consum, masymas, condis, froiz, hiperber, alcampo (DIA removed).
+# Store ids in 2.4: mercadona, consum, masymas, condis, froiz, hiperber (DIA removed; Alcampo blocked by AWS WAF).
 STORE_IDS = tuple(s.value for s in Store)
 # What a request without `stores` gets (apps 2.3.x): the 2.3.0 set minus DIA. Never a store
 # added in 2.4: those apps can neither show nor filter it.
-LEGACY_STORE_IDS = frozenset(STORE_IDS) - {Store.HIPERBER.value, Store.ALCAMPO.value}
+LEGACY_STORE_IDS = frozenset(STORE_IDS) - {Store.HIPERBER.value}
 
 
 def parse_stores(stores: Optional[str], default: frozenset = LEGACY_STORE_IDS) -> frozenset:
@@ -302,7 +308,9 @@ def parse_stores(stores: Optional[str], default: frozenset = LEGACY_STORE_IDS) -
 
 
 STORES_PARAM_DOC = ("Comma-separated store ids the user has enabled: " + ", ".join(STORE_IDS)
-                    + ". Absent: the 2.3 set (without hiperber and alcampo).")
+                    + ". Absent: the 2.3 set (without hiperber).")
+
+prices.bind_catalogue(get_wines=get_wines, wine_cache=wine_cache, cache_ready=cache_ready)
 
 
 # === Endpoints ===
@@ -312,7 +320,7 @@ async def root():
     return {
         "name": "Pomogaika Wine API",
         "version": "2.0.0",
-        "stores": ["Mercadona", "Consum", "Masymas", "Condis", "Froiz", "Hiperber", "Alcampo"],
+        "stores": ["Mercadona", "Consum", "Masymas", "Condis", "Froiz", "Hiperber"],
         "endpoints": ["/recommend", "/search", "/expert", "/health"]
     }
 
@@ -684,12 +692,6 @@ async def get_stores():
                 "name": "Hiperber",
                 "has_ean": True,
                 "coverage": "Alicante, Murcia, Valencia"
-            },
-            {
-                "id": "alcampo",
-                "name": "Alcampo",
-                "has_ean": False,
-                "coverage": "Toda España"
             },
         ]
     }

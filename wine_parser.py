@@ -31,7 +31,6 @@ class Store(Enum):
     CONDIS = "condis"
     FROIZ = "froiz"
     HIPERBER = "hiperber"   # new in 2.4
-    ALCAMPO = "alcampo"     # new in 2.4
 
 
 def _wine_type_from_name(name: str) -> Optional[str]:
@@ -955,7 +954,7 @@ class AlcampoParser:
                 brand=str(p.get("brand") or ""),
                 price=price,
                 price_per_liter=price_per_liter,
-                store=Store.ALCAMPO.value,
+                store="alcampo",  # not a Store member: Alcampo is off (AWS WAF blocks non-browser clients)
                 url=f"{self.SITE_URL}/products/{product_id}",   # 301 to the slug URL
                 image_url=image_url,
                 ean=None,
@@ -1424,11 +1423,11 @@ class WineAggregator:
         self.condis = CondisParser(postal_code)
         self.froiz = FroizParser(postal_code)
         self.hiperber = HiperberParser(postal_code)
-        self.alcampo = AlcampoParser(postal_code)
-        # Alcampo last: its requests go one at a time, and tasks queued first would hold
-        # the shared workers while they wait.
+        # AlcampoParser is kept but not registered: Alcampo's search API sits behind AWS WAF,
+        # which blocks clients that don't present themselves as a browser, and we don't
+        # disguise the server (decided 2026-12-16). Re-add it here only with real access.
         self._parsers = [self.consum, self.mercadona, self.masymas, self.condis, self.froiz,
-                         self.hiperber, self.alcampo]
+                         self.hiperber]
     
     def search_all(self, wine_type: WineType = WineType.TINTO, limit_per_store: int = 20) -> list[Wine]:
         """Search wines across all stores IN PARALLEL"""

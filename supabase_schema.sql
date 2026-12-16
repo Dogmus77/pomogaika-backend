@@ -184,3 +184,68 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.content_reactions  TO service_rol
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.article_views      TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.event_views        TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.device_tokens      TO service_role;
+
+-- =====================================================================
+-- 2.4.0: price tracking (favorites sync, price-drop push, deals)
+-- Same DDL as migrations/002_prices_2_4.sql (the file to paste into the
+-- SQL Editor). Idempotent; grants included.
+-- =====================================================================
+
+-- 10. Latest known price of every wine seen in a store catalogue.
+CREATE TABLE IF NOT EXISTS public.catalog_prices (
+    id               TEXT PRIMARY KEY,             -- wine id, e.g. consum_12739
+    store            TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    brand            TEXT,
+    image_url        TEXT,
+    url              TEXT,
+    wine_type        TEXT,
+    region           TEXT,
+    price            NUMERIC(10, 2) NOT NULL,      -- regular price
+    discount_price   NUMERIC(10, 2),
+    discount_percent INTEGER,
+    effective_price  NUMERIC(10, 2) NOT NULL,      -- discount_price ?? price
+    first_seen_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_catalog_prices_last_seen ON public.catalog_prices (last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_catalog_prices_store ON public.catalog_prices (store);
+
+-- 11. One row each time a wine's effective price changes.
+CREATE TABLE IF NOT EXISTS public.price_history (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    wine_id         TEXT NOT NULL,
+    effective_price NUMERIC(10, 2) NOT NULL,
+    regular_price   NUMERIC(10, 2),
+    seen_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_price_history_wine_seen ON public.price_history (wine_id, seen_at);
+
+-- 12. Each device's favorites (full replace via POST /favorites/sync).
+CREATE TABLE IF NOT EXISTS public.device_favorites (
+    device_id           TEXT NOT NULL,
+    wine_id             TEXT NOT NULL,
+    reference_price     NUMERIC(10, 2),
+    added_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_notified_at    TIMESTAMPTZ,
+    last_notified_price NUMERIC(10, 2),
+    PRIMARY KEY (device_id, wine_id)
+);
+CREATE INDEX IF NOT EXISTS idx_device_favorites_wine ON public.device_favorites (wine_id);
+
+-- 13. Key/value state for background jobs (last run date of the daily price-drop job).
+CREATE TABLE IF NOT EXISTS public.app_state (
+    key        TEXT PRIMARY KEY,
+    value      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- device_tokens: the «Сообщать о снижении цен» toggle (existing table keeps its grants).
+ALTER TABLE public.device_tokens
+    ADD COLUMN IF NOT EXISTS price_alerts BOOLEAN NOT NULL DEFAULT TRUE;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.catalog_prices     TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.price_history      TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.device_favorites   TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.app_state          TO service_role;
+GRANT USAGE, SELECT ON SEQUENCE public.price_history_id_seq       TO service_role;
