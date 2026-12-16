@@ -220,12 +220,23 @@ async def _refresh_wines(postal_code: str) -> None:
     try:
         loop = asyncio.get_event_loop()
         parser_wines = await loop.run_in_executor(executor, fetch_wines_sync, postal_code)
-        fresh = [WineResponse(
-            id=pw.id, name=pw.name, brand=pw.brand, price=pw.price,
-            price_per_liter=pw.price_per_liter, store=pw.store, url=pw.url,
-            image_url=pw.image_url, ean=pw.ean, region=pw.region, wine_type=pw.wine_type,
-            discount_price=pw.discount_price, discount_percent=pw.discount_percent,
-        ) for pw in parser_wines]
+        # One malformed wine must never cost the whole catalogue: on 2026-12-16 a single
+        # Froiz wine with brand=null failed validation and the refresh left the cache empty.
+        fresh, skipped = [], {}
+        for pw in parser_wines:
+            try:
+                fresh.append(WineResponse(
+                    id=pw.id, name=pw.name, brand=pw.brand or "", price=pw.price,
+                    price_per_liter=pw.price_per_liter, store=pw.store, url=pw.url or "",
+                    image_url=pw.image_url, ean=pw.ean, region=pw.region, wine_type=pw.wine_type,
+                    discount_price=pw.discount_price, discount_percent=pw.discount_percent,
+                ))
+            except Exception as e:
+                skipped[pw.store] = skipped.get(pw.store, 0) + 1
+                if skipped[pw.store] <= 3:
+                    print(f"\u26A0\uFE0F Skipped invalid wine {pw.id}: {e}".replace("\n", " "))
+        if skipped:
+            print(f"\u26A0\uFE0F Skipped {sum(skipped.values())} invalid wines: {skipped}")
         now = time.time()
         wines = _keep_previous_for_silent_stores(
             fresh, wine_cache["wines"], wine_cache.setdefault("store_updated", {}), now)

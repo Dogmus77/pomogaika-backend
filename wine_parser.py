@@ -194,8 +194,16 @@ class ConsumParser:
             
             
             prices = price_data.get("prices", {}) if isinstance(price_data, dict) else {}
+            # The current API sends a list: {"id": "PRICE"} and, while the wine is on
+            # promotion, {"id": "OFFER_PRICE"} (same platform as Masymas). Taking just
+            # the first entry missed every Consum discount.
+            offer_price = 0.0
             if isinstance(prices, list):
-                prices = prices[0] if prices else {}
+                by_id = {p.get("id"): p for p in prices if isinstance(p, dict)}
+                offer_value = (by_id.get("OFFER_PRICE") or {}).get("value") or {}
+                if isinstance(offer_value, dict):
+                    offer_price = float(offer_value.get("centAmount", 0) or 0)
+                prices = by_id.get("PRICE") or (prices[0] if prices else {})
             
             price = 0.0
             price_per_liter = 0.0
@@ -229,16 +237,12 @@ class ConsumParser:
             if price == 0:
                 return None
             
-            # Discount price
+            # Discount price: only a real reduction counts
             discount_price = None
             discount_percent = None
-            offers = price_data.get("offers", []) if isinstance(price_data, dict) else []
-            if offers and isinstance(offers, list) and len(offers) > 0:
-                offer = offers[0]
-                if isinstance(offer, dict):
-                    discount_price = float(offer.get("price", 0) or 0)
-                    if price > 0 and discount_price > 0:
-                        discount_percent = int((1 - discount_price / price) * 100)
+            if 0 < offer_price < price:
+                discount_price = offer_price
+                discount_percent = int(round((1 - offer_price / price) * 100))
             
             # URL and image
             slug = product_data.get("slug", "") if isinstance(product_data, dict) else ""
@@ -1128,7 +1132,7 @@ class FroizParser:
     Uses public REST API at servicios.froiz.com — clean JSON, no auth required.
     """
 
-    API_URL = "https://servicios.froiz.com/api/products"
+    API_URL = "https://servicios.froiz.com/api/v1/products"  # /api/products answers 404 since ~Dec 2026
     IMAGE_CDN = "https://froiz.com/cdn-cgi/imagedelivery/laxGYDNZyT04iZVpzPzryw"
     SITE_URL = "https://supermercado.froiz.com"
 
@@ -1191,7 +1195,7 @@ class FroizParser:
             if any(w in name_lower for w in exclude_words):
                 return None
 
-            brand = product.get("brand_name", "")
+            brand = product.get("brand_name") or ""  # the v1 API sends null for some wines
 
             # Price
             base_price_str = product.get("base_price", "0")
@@ -1210,8 +1214,13 @@ class FroizParser:
                 discount_price = order_price
                 discount_percent = int((1 - order_price / base_price) * 100)
 
-            # Price per liter — estimate from 75cl bottle
-            price_per_liter = round(price / 0.75, 2)
+            # Price per liter from the bottle size the API gives (e.g. "0.750", "1.000"
+            # for a brik); 75 cl only when it's missing
+            try:
+                ratio = float(product.get("measurement_unit_ratio") or 0)
+            except (TypeError, ValueError):
+                ratio = 0
+            price_per_liter = round(price / (ratio if 0 < ratio <= 5 else 0.75), 2)
 
             # Image
             image_id = product.get("image_id", "")
