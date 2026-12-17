@@ -89,7 +89,7 @@ async def _warmup_cache():
 
 _LATEST_VERSIONS = {
     "ios": "2.3.0",
-    "android": "2.3.0"
+    "android": "2.4.0"
 }
 
 @app.get("/version")
