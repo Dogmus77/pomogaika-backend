@@ -255,3 +255,35 @@ ALTER TABLE public.catalog_prices   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.price_history    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.device_favorites ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.app_state        ENABLE ROW LEVEL SECURITY;
+
+-- =====================================================================
+-- Usage analytics, phase 1
+-- Same DDL as migrations/003_usage_events.sql (the file to paste into the
+-- SQL Editor). Idempotent; grants included. Contract: docs/analytics-contract.md.
+-- =====================================================================
+
+-- 14. One row per request to /recommend, /search, /ask, /scan, /deals, /pairings
+--     from the apps (and scripts); browser requests are never logged. No IP:
+--     `visitor` is a daily salted hash. `text` is nulled after 90 days.
+CREATE TABLE IF NOT EXISTS public.usage_events (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ts           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    kind         TEXT NOT NULL,
+    platform     TEXT NOT NULL,
+    app_build    TEXT,
+    lang         TEXT,
+    visitor      TEXT,
+    device_id    TEXT,
+    params       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    text         TEXT,
+    result_count INTEGER,
+    status       SMALLINT NOT NULL,
+    latency_ms   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_ts      ON public.usage_events (ts);
+CREATE INDEX IF NOT EXISTS idx_usage_events_kind_ts ON public.usage_events (kind, ts);
+CREATE INDEX IF NOT EXISTS idx_usage_events_text_ts ON public.usage_events (ts) WHERE text IS NOT NULL;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.usage_events     TO service_role;
+GRANT USAGE, SELECT ON SEQUENCE public.usage_events_id_seq      TO service_role;
+ALTER TABLE public.usage_events ENABLE ROW LEVEL SECURITY;

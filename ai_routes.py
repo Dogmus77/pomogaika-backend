@@ -29,6 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ValidationError, field_validator
 
+import usage
 from claude_client import structured_json
 from matching import STORES_2_4, WINE_TYPES, find_matches, find_similar
 from translation import LANG_NAMES
@@ -199,6 +200,7 @@ def _normalize_ask(data: dict) -> dict:
 
 @router.post("/ask")
 async def ask_sommelier(req: AskRequest, request: Request):
+    usage.note(request, lang=req.lang, text=req.text)
     _check_rate(request, "ask", limit=10)
     data = await structured_json(
         system=ASK_SYSTEM,
@@ -213,6 +215,8 @@ async def ask_sommelier(req: AskRequest, request: Request):
     if data is None:
         raise HTTPException(status_code=502, detail="The sommelier could not answer, try again")
     result = _normalize_ask(data)
+    usage.note(request, params={"understood": result["understood"], "mode": result.get("mode"),
+                                **(result.get("params") or {})})
     logger.info(f"Ask [{req.lang}] {req.text[:80]!r} -> {json.dumps(result, ensure_ascii=False)}")
     return result
 
@@ -297,7 +301,11 @@ async def wine_pairings(req: PairingsRequest, request: Request):
     cached = _pairings_cache.get(key)
     if cached and time.time() - cached[0] < PAIRINGS_TTL:
         _pairings_cache.move_to_end(key)
+        usage.note(request, lang=req.lang, result_count=len(cached[1]),
+                   params={"wine_id": req.wine_id[:100], "cached": True})
         return {"dishes": cached[1]}
+
+    usage.note(request, lang=req.lang, params={"wine_id": req.wine_id[:100], "cached": False})
 
     _check_rate(request, "pairings", limit=30)
     # Concurrent requests for the same wine share one generation.
@@ -314,6 +322,7 @@ async def wine_pairings(req: PairingsRequest, request: Request):
     _pairings_cache.move_to_end(key)
     while len(_pairings_cache) > PAIRINGS_MAX:
         _pairings_cache.popitem(last=False)
+    usage.note(request, result_count=len(dishes))
     return {"dishes": dishes}
 
 
@@ -540,6 +549,7 @@ async def scan_bottle(request: Request):
         req = ScanRequest.model_validate_json(body)
     except ValidationError as e:
         raise RequestValidationError(e.errors(include_url=False, include_input=False))
+    usage.note(request, lang=req.lang, params={"stores": req.stores})   # never the image
     image = req.image.strip()
     if image.startswith("data:"):
         image = image.partition(",")[2]
@@ -552,6 +562,7 @@ async def scan_bottle(request: Request):
     del image, body
 
     quota = _take_daily_scan(req.device_id)
+    usage.note(request, params={"quota_left": SCAN_PER_DEVICE_PER_DAY - _scan_daily.get(quota, 0)})
     content = [
         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                      "data": base64.standard_b64encode(jpeg).decode("ascii")}},
@@ -577,11 +588,14 @@ async def scan_bottle(request: Request):
     result = _normalize_scan(data)
     if result is None:
         logger.info(f"Scan [{req.lang}] not recognized")
+        usage.note(request, result_count=0, params={"recognized": False})
         return {"recognized": False}
     label, summary, terms = result
     query = {**label, "search_terms": terms}
     matches = find_matches(query, wines, req.stores)
     similar = [] if matches else find_similar(query, wines, req.stores)
+    usage.note(request, result_count=len(matches),
+               params={"recognized": True, "matched": len(matches), "similar": len(similar)})
     logger.info(f"Scan [{req.lang}] {label['producer']!r} {label['name']!r} "
                 f"{label['wine_type']}/{label['region']} terms={terms} "
                 f"-> {len(matches)} matches, {len(similar)} similar")

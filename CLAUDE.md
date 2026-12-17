@@ -21,6 +21,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 |---|---|
 | `main.py` | FastAPI server — endpoints, caching, wine fetching, localized expert notes |
 | `sommelier.py` | Sommelier engine — pairing matrix (dish + cooking + cuisine → wine style/grapes/regions) |
+| `usage.py` | Usage analytics: middleware logging /recommend, /search, /ask, /scan, /deals, /pairings to `usage_events`, batch writer, 90-day text retention, `/admin/analytics` (contract: `docs/analytics-contract.md`) |
 | `wine_parser.py` | Store parsers: ConsumParser, MercadonaParser, MasymasParser (+ HiperberParser, same Aktios platform), CondisParser, FroizParser, AlcampoParser (not registered), WineAggregator |
 | `render.yaml` | Render.com blueprint (Frankfurt, Python 3.11). Its `plan: free` is stale: the live service is on a paid plan set in the dashboard |
 | `requirements.txt` | fastapi, uvicorn, requests, pydantic, httpx |
@@ -35,6 +36,13 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 | `GET /stores` | List supported stores | — |
 | `GET /health` | Health check + cache stats | — |
 | `GET /debug/store/{name}` | Debug individual store parser (admin JWT) | — |
+| `GET /admin/analytics`, `/admin/analytics/texts` | Usage dashboard (admin JWT) | `days`; texts: `kind=ask\|search`, `limit`, `offset` |
+
+Usage analytics (`usage.py`, `docs/analytics-contract.md`): every request to
+/recommend, /search, /ask, /scan, /deals and /pairings leaves one row in
+`usage_events` (migration 003). No IP is stored (daily salted visitor hash), browser requests are
+never logged, free texts are erased after 90 days. Endpoints add what only they know
+with `usage.note(request, ...)`; logging must never raise into or delay a request.
 
 `stores` = comma-separated store ids the app has enabled (apps ≥ 2.4 always send it).
 Absent: the 2.3 set (mercadona, consum, masymas, condis, froiz), never hiperber,

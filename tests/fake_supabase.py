@@ -1,6 +1,6 @@
 """
 In-memory stand-in for the supabase-py client: the subset of the PostgREST query
-builder that prices.py, price_alerts.py and push_notifications.py use.
+builder that prices.py, price_alerts.py, push_notifications.py and usage.py use.
 
 Semantics follow PostgREST: NULL never matches eq/lt/in, upsert updates only the
 columns it is given, ignore_duplicates returns only the inserted rows, update and
@@ -17,6 +17,7 @@ PRIMARY_KEYS = {
     "device_favorites": ("device_id", "wine_id"),
     "app_state": ("key",),
     "device_tokens": ("device_id",),
+    "usage_events": ("id",),
 }
 
 
@@ -25,8 +26,9 @@ class FakeAPIError(Exception):
 
 
 class Result:
-    def __init__(self, data):
+    def __init__(self, data, count=None):
         self.data = data
+        self.count = count
 
 
 class FakeSupabase:
@@ -62,6 +64,9 @@ class FakeSupabase:
             "app_state": lambda: {"value": {}, "updated_at": now},
             "device_tokens": lambda: {"price_alerts": True, "language": "ru",
                                       "created_at": now, "updated_at": now},
+            "usage_events": lambda: {"id": next(self._ids), "ts": now, "params": {}, "app_build": None,
+                                     "lang": None, "visitor": None, "device_id": None, "text": None,
+                                     "result_count": None, "latency_ms": None},
         }.get(table, dict)()
 
     # --- supabase-py surface ---
@@ -88,6 +93,12 @@ def _num(v):
 
 def _matches(row: dict, op: str, column: str, arg: Any) -> bool:
     v = _value(row, column)
+    if op.startswith("not."):
+        # SQL NOT: a NULL comparison stays NULL (no match); only `is` sees NULLs
+        inner = op[4:]
+        if inner != "is" and v is None:
+            return False
+        return not _matches(row, inner, column, arg)
     if op == "is":
         if arg in (None, "null"):
             return v is None
@@ -123,10 +134,14 @@ class FakeQuery:
         self.filters: list[tuple[str, str, Any]] = []
         self.order_by: list[tuple[str, bool]] = []
         self.rng: Optional[tuple[int, int]] = None
+        self.negate = False
+        self.count_method = None
+        self.count = None
 
     # operations
-    def select(self, columns: str = "*", **_):
+    def select(self, columns: str = "*", count=None, **_):
         self.op = "select"
+        self.count_method = count
         self.columns = None if columns.strip() == "*" else [c.strip() for c in columns.split(",")]
         return self
 
@@ -148,7 +163,14 @@ class FakeQuery:
 
     # filters & modifiers
     def _f(self, op, column, arg):
+        if self.negate:
+            op, self.negate = f"not.{op}", False
         self.filters.append((op, column, arg))
+        return self
+
+    @property
+    def not_(self):
+        self.negate = True
         return self
 
     def eq(self, c, v): return self._f("eq", c, v)
@@ -187,12 +209,15 @@ class FakeQuery:
         failures = self.db._failures.get((self.t, self.op))
         if failures:
             raise failures.pop(0)
-        return Result(getattr(self, f"_do_{self.op}")())
+        data = getattr(self, f"_do_{self.op}")()
+        return Result(data, self.count)
 
     def _do_select(self):
         rows = self._where()
         for column, desc in reversed(self.order_by):
             rows = sorted(rows, key=lambda r: (r.get(column) is None, r.get(column)), reverse=desc)
+        if self.count_method:
+            self.count = len(rows)
         if self.rng:
             rows = rows[self.rng[0]:self.rng[1] + 1]
         if self.columns is None:
