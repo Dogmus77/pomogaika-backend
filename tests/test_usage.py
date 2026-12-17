@@ -293,7 +293,7 @@ def test_phase2_headers(app_client):
     app_client.get("/search?query=x", headers={"User-Agent": ANDROID_UA, "X-Device-Id": "dev-42",
                                                "X-App-Version": "2.5.0"})
     [e] = events()
-    assert e["device_id"] == "dev-42" and e["app_build"] == "2.5.0"
+    assert e["device_id"] is None and e["app_build"] == "2.5.0"  # X-Device-Id ignored until phase 2
 
 
 # --- writer --------------------------------------------------------------------------------

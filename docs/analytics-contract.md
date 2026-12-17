@@ -36,7 +36,7 @@ The owner runs it by hand in the Supabase SQL Editor (idempotent). Explicit
 | app_build | text null | `X-App-Version` header if sent (phase 2), else iOS build from the UA (`Pomogaika/15 CFNetwork/...` → `15`) |
 | lang | text null | request `lang` (query param for GET, body for POST) |
 | visitor | text null | daily anonymous visitor hash (§2) |
-| device_id | text null | only from an `X-Device-Id` header (nobody sends it yet). /scan's body `device_id` is NOT copied |
+| device_id | text null | always null in phase 1 (the `X-Device-Id` header is ignored until phase 2 and its policy update). /scan's body `device_id` is NOT copied |
 | params | jsonb not null default '{}' | kind-specific, §3 |
 | text | text null | free text (ask text, search query), max 500 chars; nulled after 90 days |
 | result_count | int null | wines returned in the response (recommend/search/deals), dishes (pairings), catalogue matches (scan) |

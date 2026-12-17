@@ -296,7 +296,9 @@ def start_event(kind: str, scope: dict) -> Optional[dict]:
         "ts": now.isoformat(), "kind": kind, "platform": platform,
         "app_build": _clip(headers.get("x-app-version"), 32) or build,
         "lang": None, "visitor": None,
-        "device_id": _clip(headers.get("x-device-id"), 128),
+        # Phase 1 promises no device id (privacy policy 3.11): X-Device-Id is NOT read
+        # until phase 2 ships together with the policy update that announces it.
+        "device_id": None,
         "params": {}, "text": None, "result_count": None,
         "_day": day, "_t0": time.monotonic(),
     }
