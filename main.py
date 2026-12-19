@@ -88,7 +88,7 @@ async def _warmup_cache():
 # === App Version Check ===
 
 _LATEST_VERSIONS = {
-    "ios": "2.3.0",
+    "ios": "2.4.0",
     "android": "2.4.0"
 }
 
