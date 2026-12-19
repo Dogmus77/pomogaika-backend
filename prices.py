@@ -26,6 +26,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from postgrest.types import ReturnMethod
 from pydantic import BaseModel, Field, field_validator
 
+import usage
 from ai_routes import _check_rate
 from supabase_client import get_supabase, reset_supabase
 
@@ -433,6 +434,7 @@ def cap_per_store(items: list, limit: int, offset: int, share: float = DEALS_STO
 
 @router.get("/deals")
 async def deals(
+    request: Request,
     lang: str = Query("ru", description="ru, uk, be, en, es (wine fields are not localized)"),
     stores: Optional[str] = Query(None, description="comma-separated store ids; absent = all 2.4 stores"),
     wine_type: Optional[str] = Query(None, description="tinto, blanco, rosado, cava, espumoso"),
@@ -457,6 +459,7 @@ async def deals(
         else w.model_copy(update={"discount_percent": round(_discount_ratio(w) * 100)})
         for w in cap_per_store(items, limit, offset)
     ]
+    usage.note(request, result_count=len(page), params={"total": len(items)})
     return {
         "wines": page,
         "total": len(items),

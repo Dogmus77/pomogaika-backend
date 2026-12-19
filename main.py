@@ -11,7 +11,7 @@ import re
 # Render's logs.
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-from fastapi import FastAPI, Query, HTTPException, Depends
+from fastapi import FastAPI, Query, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
@@ -26,6 +26,7 @@ from ai_routes import router as ai_router
 from auth import require_admin
 import prices          # 2.4: catalogue snapshot, /favorites/sync, /deals
 import price_alerts    # 2.4: daily price-drop push
+import usage           # usage analytics (docs/analytics-contract.md)
 
 app = FastAPI(
     title="Pomogaika Wine API",
@@ -39,6 +40,7 @@ app.include_router(public_router)
 app.include_router(ai_router)          # /ask, /pairings (2.3.0), /scan (2.4.0)
 app.include_router(prices.router)      # /favorites/sync, /deals (2.4.0)
 app.include_router(price_alerts.admin_router)  # /admin/jobs/price-drops (2.4.0)
+app.include_router(usage.admin_router)         # /admin/analytics
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,6 +49,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Logs /recommend, /search, /ask, /scan, /deals, /pairings to usage_events after the
+# response has gone out; never changes or delays a response.
+app.add_middleware(usage.UsageMiddleware)
 
 # Initialization
 sommelier = SommelierEngine()
@@ -71,6 +76,13 @@ async def startup_warmup():
     print("🚀 Starting cache warmup...")
     asyncio.create_task(_warmup_cache())
     price_alerts.start_price_drop_scheduler()
+    usage.start_usage_writer()
+
+
+@app.on_event("shutdown")
+async def shutdown_flush_usage():
+    """Write the usage events still in memory before the process exits (deploys)."""
+    await usage.shutdown_flush()
 
 
 async def _warmup_cache():
@@ -384,6 +396,7 @@ async def get_expert_recommendations(
 
 @app.get("/recommend", response_model=RecommendationResponse)
 async def recommend_wines(
+    request: Request,
     dish: str = Query(..., description="Dish type: fish, meat, poultry, vegetables, pasta, cheese"),
     cooking_method: Optional[str] = Query(None, description="Cooking method: raw, steamed, grilled, fried, roasted, stewed, creamy, tomato, spicy"),
     meal_time: Optional[str] = Query(None, description="Meal time: lunch, dinner, aperitivo"),
@@ -463,7 +476,8 @@ async def recommend_wines(
 
     # 7. Store-diverse selection: ensure each store is represented
     scored_wines = _diverse_selection(scored, limit)
-    
+    usage.note(request, result_count=len(scored_wines), params={"total": len(filtered)})
+
     return RecommendationResponse(
         total=len(filtered),
         expert_summary=primary_rec.description,
@@ -617,6 +631,7 @@ def get_expert_note(wine: WineResponse, rec, lang: str = "ru") -> str:
 
 @app.get("/search")
 async def search_wines(
+    request: Request,
     query: Optional[str] = Query(None, description="Search query"),
     wine_type: Optional[str] = Query(None, description="tinto, blanco, rosado, cava"),
     region: Optional[str] = Query(None, description="DO Region"),
@@ -660,10 +675,12 @@ async def search_wines(
     
     # Sort by price
     filtered.sort(key=lambda w: w.discount_price or w.price)
-    
+    page = filtered[:limit]
+    usage.note(request, result_count=len(page), params={"total": len(filtered)})
+
     return {
         "total": len(filtered),
-        "wines": filtered[:limit]
+        "wines": page
     }
 
 
