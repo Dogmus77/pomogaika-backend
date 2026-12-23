@@ -65,7 +65,7 @@ class Life(World):
             return result
         return wrapped
 
-    def mail(self, to, subject, body):
+    def mail(self, to, subject, body, image=None):
         self.maybe_crash()
         if not self.mail_works:
             return False

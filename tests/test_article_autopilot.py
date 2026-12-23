@@ -41,9 +41,9 @@ class World:
             draft = aw.Draft(title=f"Статья {n}", push_title=f"Пуш {n}", push="Текст пуша", body="**Тело**",
                              topic=f"topic{n}", warnings=list(self.warnings))
             row = self.db.table("articles").insert({
-                "title": draft.title, "body": draft.body, "language": "ru",
+                "title": draft.title, "body": draft.body, "language": "ru", "image_url": f"https://photos/{n}.jpg",
                 "translations": {l: {"title": l, "body": l} for l in ("en", "es", "uk", "be")}}).execute().data[0]
-            return {"id": row["id"], "title": draft.title, "body": draft.body, "draft": draft}
+            return {"id": row["id"], "title": draft.title, "body": draft.body, "image_url": row["image_url"], "draft": draft}
 
         async def push(title, body, data=None, source_lang="ru"):
             self.pushes.append((title, body, data))
@@ -57,8 +57,16 @@ class World:
         monkeypatch.setattr(cr, "write_article", write_article)
         monkeypatch.setattr(ap, "send_push_async", push)
         monkeypatch.setattr(ap, "translate_article", translate)
-        monkeypatch.setattr(ap.mailer, "send_text", lambda to, subject, body: self.mail_works and not self.mails.append((to, subject, body)))
+        monkeypatch.setattr(ap.mailer, "send_text", self.send_mail)
+        self.photos, self.photo_works = [], True
+        monkeypatch.setattr(ap.mailer, "fetch_image", lambda url: (url.encode(), "jpeg") if self.photo_works else None)
         monkeypatch.setattr(ap.mailer, "configured", lambda: True)
+
+    def send_mail(self, to, subject, body, image=None):
+        if self.mail_works:
+            self.mails.append((to, subject, body))
+            self.photos.append(image)
+        return self.mail_works
 
     def tick(self, now):
         """One check; mails about problems leave at the check after it."""
@@ -68,8 +76,7 @@ class World:
             state = ap._read(ap.STATE_KEY)
             if not (state.get("outbox") and self.mail_works):
                 break
-            subject, body = state["outbox"][0]
-            assert ap.mailer.send_text(ap.load_settings()["notify_email"], subject, body)
+            assert asyncio.run(ap._mail(ap.load_settings(), *state["outbox"][0]))
             ap.save_state(state, outbox=state["outbox"][1:])
         return did
 
@@ -384,6 +391,28 @@ def test_review_without_a_delivered_mail_is_not_consent(w, monkeypatch):
     assert w.tick(SLOT + timedelta(minutes=1)) != "published" and not w.pushes
 
 
+@pytest.mark.parametrize("warnings", [[], ["замечание"]])
+def test_the_photo_comes_with_the_mail(w, warnings):
+    w.warnings = warnings
+    w.on(); w.tick(DAY_BEFORE)
+    assert w.photos == [(b"https://photos/1.jpg", "jpeg")] and "Фото приложить" not in w.mails[0][2]
+
+
+def test_photo_that_does_not_load_does_not_stop_the_mail(w):
+    w.photo_works = False
+    w.on()
+    assert w.tick(DAY_BEFORE) == "scheduled" and w.photos == [None]
+    assert w.mails[0][2].endswith("Фото приложить не удалось, вот ссылка: https://photos/1.jpg")
+    assert w.tick(SLOT) == "published"
+
+
+def test_outbox_written_before_photos_still_goes_out(w):
+    w.on(); state = ap.load_state()
+    ap.save_state(state, outbox=[["Тема", "Текст"]])
+    asyncio.run(ap.tick(DAY_BEFORE - timedelta(hours=5)))
+    assert w.mails == [("owner@example.com", "Тема", "Текст")] and w.photos == [None]
+
+
 def test_problem_mail_waits_for_the_mail_server(w):
     w.fail_writing, w.mail_works = True, False
     w.on(mode="auto")
@@ -645,7 +674,7 @@ def test_write_article_saves_a_translated_draft(monkeypatch):
     monkeypatch.setattr(cr, "_fetch_stock_image", photo)
     got = asyncio.run(cr.write_article(SLOT.date(), [], "Соседка зовёт на чай"))
     row = db.rows("articles")[1]
-    assert got["id"] == row["id"] and row["is_published"] is False and row["image_url"] == "new.jpg"
+    assert got["image_url"] == "new.jpg" and got["id"] == row["id"] and row["is_published"] is False and row["image_url"] == "new.jpg"
     assert row["body"].endswith("*Фото: [P](u) / [Pexels](s)*") and row["translations"]["en"]["title"] == "Guests"
     assert "Соседка зовёт на чай" in seen["prompt"] and "- Старая" in seen["prompt"]
     assert seen["photo"] == ("friends wine", frozenset({"used.jpg"}))

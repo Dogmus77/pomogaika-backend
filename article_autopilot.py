@@ -11,7 +11,7 @@ held until an admin approves it: a push to everyone can't be taken back.
 
 State lives in app_state, no table of its own:
 - 'article_autopilot_settings': written only by the admin endpoints;
-- 'article_autopilot': {"rev", "pending": {...}, "outbox": [[subject, body]]}, this week's
+- 'article_autopilot': {"rev", "pending": {...}, "outbox": [[subject, body, photo URL]]}, this week's
   article and the mails about problems, kept until the mail server takes them;
 - 'article_topics': {"history": [{"topic", "date"}]}, apart from `pending` because the
   admin's «Сгенерировать» writes it too.
@@ -146,10 +146,10 @@ def topic_history() -> list[dict]:
         return []
 
 
-def _outbox(state: dict, subject: str, body: str) -> list:
+def _outbox(state: dict, subject: str, body: str, image_url: Optional[str] = None) -> list:
     """The outbox with one more mail: saved together with the change it reports, so neither
     a restart nor a mail outage can swallow it. tick() sends it."""
-    return (state.get("outbox") or [])[-9:] + [[subject, body]]
+    return (state.get("outbox") or [])[-9:] + [[subject, body, image_url]]
 
 
 def remember_topic(topic: str, day: date) -> None:
@@ -201,7 +201,7 @@ async def _write_draft(state: dict, settings: dict, slot: datetime, now: datetim
         "push": draft.push or draft.title, "topic": draft.topic, "text_hash": text_hash(article),
         **({"status": "held", "warnings": draft.warnings} if draft.warnings else {}),
     }
-    changes = {"outbox": _outbox(state, *_draft_mail(settings, ready, article["body"]))} if draft.warnings else {}
+    changes = {"outbox": _outbox(state, *_draft_mail(settings, ready, article))} if draft.warnings else {}
     saved = await asyncio.to_thread(save_state, state, pending=ready, **changes)
     if saved is None:
         # Took longer than STALE and another check moved on; the draft stays a plain draft.
@@ -223,20 +223,20 @@ async def _ask_for_review(state: dict, settings: dict, now: datetime) -> str:
         await asyncio.to_thread(update_pending, state, status="gone")
         return "gone"
     if datetime.fromisoformat(p["publish_at"]) - now < MIN_REVIEW:
-        return await _hold(state, settings, TOO_CLOSE, article["body"])
-    if await _mail(settings, *_draft_mail(settings, p, article["body"])):
+        return await _hold(state, settings, TOO_CLOSE, article)
+    if await _mail(settings, *_draft_mail(settings, p, article)):
         await asyncio.to_thread(update_pending, state, seen=True)
         return "scheduled"
     tries = p.get("mail_tries", 0) + 1
     if tries < MAX_TRIES:
         await asyncio.to_thread(update_pending, state, mail_tries=tries)      # again at the next check
         return "mail_retry"
-    return await _hold(state, settings, NO_MAIL, article["body"])
+    return await _hold(state, settings, NO_MAIL, article)
 
 
-async def _hold(state: dict, settings: dict, reason: str, body: str) -> str:
+async def _hold(state: dict, settings: dict, reason: str, article: dict) -> str:
     p = {**state["pending"], "status": "held", "warnings": [reason]}
-    saved = await asyncio.to_thread(save_state, state, pending=p, outbox=_outbox(state, *_draft_mail(settings, p, body)))
+    saved = await asyncio.to_thread(save_state, state, pending=p, outbox=_outbox(state, *_draft_mail(settings, p, article)))
     return "held" if saved else "busy"
 
 
@@ -272,14 +272,20 @@ def _when(iso: str) -> str:
     return f"{article_writer.ru_date(dt.date())} в {dt:%H:%M}"
 
 
-async def _mail(settings: dict, subject: str, body: str) -> bool:
+async def _mail(settings: dict, subject: str, body: str, image_url: Optional[str] = None) -> bool:
     if not settings.get("notify_email"):
         return False
-    return await asyncio.to_thread(mailer.send_text, settings["notify_email"], subject, body)
+
+    def send():
+        image = mailer.fetch_image(image_url) if image_url else None
+        # A photo that doesn't load must not hold up the mail: without it the article won't come out.
+        lost = f"\n\nФото приложить не удалось, вот ссылка: {image_url}" if image_url and not image else ""
+        return mailer.send_text(settings["notify_email"], subject, body + lost, image)
+    return await asyncio.to_thread(send)
 
 
-def _draft_mail(settings: dict, pending: dict, body: str) -> tuple[str, str]:
-    """(subject, text) about a draft that is on schedule or held."""
+def _draft_mail(settings: dict, pending: dict, article: dict) -> tuple[str, str, Optional[str]]:
+    """(subject, text, photo URL) about a draft that is on schedule or held."""
     when, link = _when(pending["publish_at"]), ADMIN_URL + pending["article_id"]
     if pending["status"] == "held":
         subject = f"Статья ждёт вашего решения: {pending['title']}"
@@ -292,17 +298,17 @@ def _draft_mail(settings: dict, pending: dict, body: str) -> tuple[str, str]:
                 + (" вместе с пушем." if settings["push"] else ", без пуша.")
                 + "\nПравки, сохранённые в админке до этого времени, попадут в статью."
                   "\nНе нравится: на странице «Статьи» есть «Пропустить» и «Написать другую».")
-    text = re.sub(r"[*#]+ ?", "", body)
+    text = re.sub(r"[*#]+ ?", "", article["body"])
     return (subject, f"{head}\n\nРедактировать: {link}\n\n"
                        f"Пуш: {pending['push_title']}\n{pending['push']}\n\n{'-' * 40}\n\n"
-                       f"{pending['title']}\n\n{text}")
+                       f"{pending['title']}\n\n{text}", article.get("image_url"))
 
 
 # --- publishing -------------------------------------------------------------------------------
 
 def _get_article(article_id: str) -> Optional[dict]:
     rows = get_supabase().table("articles").select(
-        "id, title, body, language, translations, is_published, created_at").eq("id", article_id).execute().data
+        "id, title, body, image_url, language, translations, is_published, created_at").eq("id", article_id).execute().data
     return rows[0] if rows else None
 
 

@@ -1027,7 +1027,7 @@ async def write_article(day, history: list, topic_text: Optional[str] = None) ->
     logger.info(f"Generated article: '{draft.title}' (id: {article_id}, topic: {topic.key}, "
                 f"warnings: {draft.warnings or 'none'})")
     await _translate_article_task_async(article_id, draft.title, body, "ru")
-    return {"id": article_id, "title": draft.title, "body": body, "draft": draft}
+    return {"id": article_id, "title": draft.title, "body": body, "image_url": image_url, "draft": draft}
 
 
 async def _generate_article_task(topic_text: Optional[str] = None):
