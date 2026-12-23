@@ -8,13 +8,14 @@ import requests
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, UploadFile, File, Query as QueryParam
 from pydantic import BaseModel
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid as uuid_mod
 import io
 import logging
 import asyncio
 from collections import Counter, defaultdict
 
+import mailer
 from supabase_client import get_supabase, new_auth_client, supabase_query
 from auth import AdminUser, get_current_user, require_admin
 from translation import (translate_article, translate_event, translate_expert,
@@ -682,26 +683,30 @@ async def refresh_article(
     return {"status": "refreshed", "article_id": article_id}
 
 
+class GenerateArticleRequest(BaseModel):
+    topic: Optional[str] = None      # the situation in the admin's own words; empty = pick one
+
+
 @admin_router.post("/articles/generate")
 async def generate_article(
     background_tasks: BackgroundTasks,
+    body: Optional[GenerateArticleRequest] = None,
     user: AdminUser = Depends(require_admin)
 ):
     """Generate a new wine article using Claude AI. Returns immediately, generates in background."""
-    import os
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
+    if not os.environ.get("ANTHROPIC_API_KEY"):
         raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not configured")
 
-    background_tasks.add_task(_generate_article_task, api_key)
+    background_tasks.add_task(_generate_article_task, (body.topic if body else None) or None)
     return {"status": "generation_started", "message": "Article is being generated in background",
             "model": _article_model()}
 
 
-def _fetch_stock_image(query: str) -> Optional[dict]:
+def _fetch_stock_image(query: str, used: frozenset = frozenset()) -> Optional[dict]:
     """
     Search Pexels for a relevant landscape photo. Returns dict with the image
     URL + attribution metadata, or None on failure (caller falls back to pool).
+    Photos whose URL is in `used` are skipped while there are others.
 
     Required env: PEXELS_API_KEY (free tier: 200 req/hour, 20k/month — plenty
     for our weekly article generation).
@@ -735,7 +740,7 @@ def _fetch_stock_image(query: str) -> Optional[dict]:
         # 2. Prefer the first (highest-relevance) hit. Pexels pre-renders sized
         #    variants; large2x (~1880px wide) is our hero image, landscape is a
         #    pre-cropped fallback.
-        photo = photos[0]
+        photo = next((p for p in photos if (p.get("src") or {}).get("large2x") not in used), photos[0])
         src = photo.get("src") or {}
         image_url = src.get("large2x") or src.get("landscape") or src.get("large")
         if not image_url:
@@ -908,185 +913,136 @@ def _article_model() -> str:
     return os.environ.get("ANTHROPIC_MODEL", ARTICLE_MODEL_DEFAULT)
 
 
-async def _generate_article_task(api_key: str):
-    """Background task: generate article with Claude, save to DB, auto-translate."""
+# Shown when Pexels has nothing (or no key): wine photos on Unsplash.
+WINE_PHOTO_POOL = [f"https://images.unsplash.com/photo-{p}?w=800&q=80" for p in (
+    "1510812431401-41d2bd2722f3",  # wine glass close-up
+    "1506377247377-2a5b3b417ebb",  # wine pouring
+    "1474722883778-792e7990302f",  # wine bottles on shelf
+    "1553361371-9b22f78e8b1d",     # wine cellar barrels
+    "1516594915697-87eb3b1c14ea",  # red wine glass on table
+    "1567529692333-de9fd6772897",  # vineyard landscape
+    "1504279577054-acfeccf8fc52",  # wine tasting setup
+    "1558642452-9d2a7deb7f62",     # wine and cheese pairing
+    "1528823872057-9c018a7a7553",  # wine cork and bottle
+    "1586370434639-0fe43b2d32e6",  # grapes on vine
+    "1423483641154-5411ec9c0ddf",  # red wine close-up
+)]
+
+
+async def _ask_article_model(prompt: str) -> Optional[str]:
+    """One request to the article model. The reply text, or None if it can't be used."""
     import anthropic
 
+    # Async client: this runs on the event loop, and a sync call would stall every
+    # other API request for the whole generation.
+    # A reply takes about a minute. The limits keep three attempts within the time after
+    # which the autopilot takes a draft for abandoned (article_autopilot.STALE).
+    client = anthropic.AsyncAnthropic(timeout=180, max_retries=1)
+    model = _article_model()
+    # Server-side refusal fallback is model-specific (e.g. Haiku 5.5 has none),
+    # so it is only sent for the default model it was set up for.
+    fallback_kwargs = (
+        {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+        if model == ARTICLE_MODEL_DEFAULT else {}
+    )
     try:
-        sb = get_supabase()
-
-        # Get existing article titles to avoid duplicates
-        existing = sb.table("articles").select("title").execute()
-        existing_titles = [a["title"] for a in (existing.data or [])]
-        titles_list = "\n".join(f"- {t}" for t in existing_titles) if existing_titles else "Нет статей"
-
-        # Get Николай expert ID
-        experts = sb.table("experts").select("id, name").execute()
-        nikolay = next((e for e in (experts.data or []) if "Николай" in e.get("name", "") or "николай" in e.get("name", "").lower()), None)
-        if not nikolay:
-            logger.error("Generate article: expert 'Николай' not found")
-            return
-        expert_id = nikolay["id"]
-
-        # Generate with Claude. Async client: this runs on the event loop, and a
-        # sync call would stall every other API request for the whole generation.
-        client = anthropic.AsyncAnthropic(api_key=api_key)
-        model = _article_model()
-        # Server-side refusal fallback is model-specific (e.g. Haiku 5.5 has none),
-        # so it is only sent for the default model it was set up for.
-        fallback_kwargs = (
-            {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-            if model == ARTICLE_MODEL_DEFAULT else {}
-        )
-        request = dict(
+        message = await client.beta.messages.create(
             model=model,
             # Thinking is on by default on 5.x models and counts toward this
             # ceiling, and their tokenizer counts Cyrillic ~30% longer than 4.x.
             # Only generated tokens are billed, not the ceiling.
             max_tokens=16000,
+            messages=[{"role": "user", "content": prompt}],
             **fallback_kwargs,
-            messages=[{
-                "role": "user",
-                "content": f"""Ты — Николай, AI-сомелье и винный эксперт с 15-летним стажем. Ты пишешь статьи для приложения Pomogaika — помощник по выбору вина в испанских супермаркетах (Consum, Mercadona, Masymas, Condis, Froiz, Hiperber).
-
-Напиши новую статью о вине на русском языке. Статья должна быть:
-- Полезной и практичной для людей, покупающих вино в супермаркетах Испании
-- Длиной 500-800 слов
-- С использованием **жирного** и *курсивного* текста для выделения ключевых моментов (markdown)
-- Написана простым и дружелюбным языком, без снобизма
-- Про конкретную тему (сорта винограда, регионы Испании, сочетания с едой, сезонные рекомендации, как выбрать вино по случаю, и т.д.)
-- ВАЖНО: между абзацами ОБЯЗАТЕЛЬНО оставляй пустую строку (двойной перенос). Каждый подзаголовок должен быть на отдельной строке с пустыми строками до и после него. Текст должен быть хорошо структурирован и легко читаем.
-
-Уже существующие статьи (НЕ повторяй их темы):
-{titles_list}
-
-Ответь СТРОГО в формате:
-TITLE: Заголовок статьи
-IMAGE: ключевое слово для поиска фото (на английском, 1-2 слова про вино)
-BODY:
-Текст статьи..."""
-            }]
         )
+    except anthropic.APIError as e:
+        logger.error(f"Generate article: {type(e).__name__}: {e}")
+        return None
+    # A truncated or declined reply must not be saved as a draft.
+    if message.stop_reason != "end_turn":
+        logger.error(f"Generate article: model={message.model} stop_reason={message.stop_reason} — nothing saved")
+        return None
+    logger.info(f"Generate article: model={message.model}, {message.usage.input_tokens} in / "
+                f"{message.usage.output_tokens} out tokens")
+    # Read text blocks by type: on 5.x models the reply opens with a thinking
+    # block (and may carry a fallback marker), so content[0] is not the text.
+    return "".join(b.text for b in message.content if b.type == "text").strip()
 
-        for attempt in (1, 2):
-            message = await client.beta.messages.create(**request)
 
-            # A truncated or declined reply must not be saved as a draft.
-            if message.stop_reason != "end_turn":
-                logger.error(f"Generate article: model={message.model} stop_reason={message.stop_reason} — nothing saved")
-                return
+async def write_article(day, history: list, topic_text: Optional[str] = None) -> Optional[dict]:
+    """
+    Write an article that comes out on `day`, save it as a draft and translate it.
+    Topics, rules and checks live in article_writer. Returns {"id", "title", "body",
+    "draft"} or None. `history` is the list of topics already used.
+    """
+    import random
+    import article_writer
 
-            # Read text blocks by type: on 5.x models the reply opens with a thinking
-            # block (and may carry a fallback marker), so content[0] is not the text.
-            response_text = "".join(b.text for b in message.content if b.type == "text").strip()
+    def load():
+        sb = get_supabase()
+        experts = sb.table("experts").select("id, name").execute().data or []
+        return (_fetch_all(sb, "articles", "id, title, image_url, is_published, created_at"),
+                _fetch_all(sb, "article_views", "article_id, device_id, viewed_at"),
+                next((e["id"] for e in experts if "николай" in (e.get("name") or "").lower()), None))
 
-            # Now and then the model writes a Cyrillic letter as bytes that don't make
-            # valid UTF-8, and the API returns U+FFFD in its place (2026-10-29 draft:
-            # "ол\ufffd\ufffdросо"). Nothing downstream can tell which letter it was, so ask again.
-            if "\ufffd" not in response_text:
-                break
-            if attempt == 1:
-                logger.warning("Generate article: reply has broken characters (U+FFFD), asking again")
-            else:
-                logger.error("Generate article: second reply also has U+FFFD; saving the draft for review anyway")
+    articles, views, expert_id = await asyncio.to_thread(load)
+    if expert_id is None:
+        logger.error("Generate article: expert 'Николай' not found")
+        return None
+    articles.sort(key=lambda a: str(a.get("created_at")), reverse=True)
 
-        # Parse response
-        title = ""
-        image_keyword = "wine"
-        body = ""
+    topic = article_writer.custom_topic(topic_text) if topic_text else article_writer.pick_topic(day, history)
+    bottles = await article_writer.catalogue_shortlist(topic)
+    ranked = article_writer.rank_by_readers([a for a in articles if a.get("is_published")], views,
+                                            datetime.now(timezone.utc))
+    draft = await article_writer.compose(topic, day, bottles, [a["title"] for a in articles], ranked,
+                                         _ask_article_model)
+    if draft is None:
+        logger.error(f"Generate article: nothing usable for topic '{topic.key}'")
+        return None
 
-        lines = response_text.split("\n")
-        mode = None
-        body_lines = []
+    used = frozenset(a["image_url"] for a in articles if a.get("image_url"))
+    image = await asyncio.to_thread(_fetch_stock_image, draft.image or "spanish wine", used)
+    body = draft.body
+    if image:
+        image_url = image["url"]
+        # The credit goes in before the translation step; the translator preserves it.
+        body += _attribution_footer(image, "ru")
+    else:
+        image_url = random.choice([u for u in WINE_PHOTO_POOL if u not in used] or WINE_PHOTO_POOL)
+        logger.warning(f"Pexels search failed for '{draft.image}', fell back to pool")
 
-        for line in lines:
-            if line.startswith("TITLE:"):
-                title = line[6:].strip()
-                mode = "title"
-            elif line.startswith("IMAGE:"):
-                image_keyword = line[6:].strip()
-                mode = "image"
-            elif line.startswith("BODY:"):
-                mode = "body"
-            elif mode == "body":
-                body_lines.append(line)
+    result = await asyncio.to_thread(lambda: get_supabase().table("articles").insert({
+        "expert_id": expert_id,
+        "title": draft.title,
+        "body": body,
+        "image_url": image_url,
+        "language": "ru",
+        "is_published": False,
+    }).execute())
+    if not result.data:
+        logger.error("Generate article: failed to insert into DB")
+        return None
+    article_id = result.data[0]["id"]
+    logger.info(f"Generated article: '{draft.title}' (id: {article_id}, topic: {topic.key}, "
+                f"warnings: {draft.warnings or 'none'})")
+    await _translate_article_task_async(article_id, draft.title, body, "ru")
+    return {"id": article_id, "title": draft.title, "body": body, "draft": draft}
 
-        body = "\n".join(body_lines).strip()
 
-        # Post-process: ensure proper paragraph breaks for markdown rendering
-        # CommonMark treats single \n as soft break (space), need \n\n for paragraphs
-        import re
-        # Normalize: any sequence of 1+ newlines → exactly \n\n (paragraph break)
-        body = re.sub(r'\n{1,}', '\n\n', body)
-        # Ensure blank line before bold headers like **Заголовок**
-        body = re.sub(r'([^\n])\n\n(\*\*)', r'\1\n\n\2', body)
-        # Remove leading/trailing whitespace
-        body = body.strip()
+async def _generate_article_task(topic_text: Optional[str] = None):
+    """Background task behind the admin's «Сгенерировать» button."""
+    import article_autopilot
+    import article_writer
 
-        if not title or not body:
-            logger.error(f"Generate article: failed to parse response. Title='{title}', body length={len(body)}")
-            return
-
-        # Pick a relevant image from Pexels search (with fallback pool)
-        image_result = _fetch_stock_image(image_keyword or "spanish wine")
-        if image_result:
-            image_url = image_result["url"]
-            # Append attribution as markdown footer in the original language (ru).
-            # Added BEFORE the translation step; the translator preserves it.
-            body = body + _attribution_footer(image_result, "ru")
-        else:
-            # Fallback: random pick from curated pool, prefer unused
-            import random
-            WINE_PHOTO_POOL = [
-                "photo-1510812431401-41d2bd2722f3",  # wine glass close-up
-                "photo-1506377247377-2a5b3b417ebb",   # wine pouring
-                "photo-1474722883778-792e7990302f",   # wine bottles on shelf
-                "photo-1553361371-9b22f78e8b1d",   # wine cellar barrels
-                "photo-1516594915697-87eb3b1c14ea",   # red wine glass on table
-                "photo-1567529692333-de9fd6772897",   # vineyard landscape
-                "photo-1504279577054-acfeccf8fc52",   # wine tasting setup
-                "photo-1558642452-9d2a7deb7f62",   # wine and cheese pairing
-                "photo-1528823872057-9c018a7a7553",   # wine cork and bottle
-                "photo-1586370434639-0fe43b2d32e6",   # grapes on vine
-                "photo-1423483641154-5411ec9c0ddf",   # red wine close-up
-            ]
-            used_urls = set(a.get("image_url", "") for a in (existing.data or []))
-            available_photos = [p for p in WINE_PHOTO_POOL if f"https://images.unsplash.com/{p}?w=800&q=80" not in used_urls]
-            if not available_photos:
-                available_photos = WINE_PHOTO_POOL
-            chosen_photo = random.choice(available_photos)
-            image_url = f"https://images.unsplash.com/{chosen_photo}?w=800&q=80"
-            logger.warning(f"Pexels search failed for '{image_keyword}', fell back to pool")
-
-        # Save article (as draft)
-        insert_data = {
-            "expert_id": expert_id,
-            "title": title,
-            "body": body,
-            "image_url": image_url,
-            "language": "ru",
-            "is_published": False,
-        }
-        result = sb.table("articles").insert(insert_data).execute()
-
-        if result.data:
-            article_id = result.data[0]['id']
-            logger.info(f"Generated article: '{title}' (id: {article_id}, model: {message.model})")
-            # Auto-translate the generated article
-            try:
-                translations = await translate_article(title, body, "ru")
-                if translations:
-                    sb.table("articles").update(
-                        {"translations": translations}
-                    ).eq("id", article_id).execute()
-                    logger.info(f"Auto-translated generated article {article_id}: {list(translations.keys())}")
-            except Exception as te:
-                logger.error(f"Auto-translate failed for generated article {article_id}: {te}")
-        else:
-            logger.error("Generate article: failed to insert into DB")
-
+    try:
+        day = datetime.now(article_writer.MADRID).date()
+        history = await asyncio.to_thread(article_autopilot.topic_history)
+        article = await write_article(day, history, topic_text)
+        if article and article["draft"].topic != "custom":
+            await asyncio.to_thread(article_autopilot.remember_topic, article["draft"].topic, day)
     except Exception as e:
-        logger.error(f"Generate article error: {e}")
+        logger.error(f"Generate article error: {e}", exc_info=True)
 
 
 class TranslationUpdate(BaseModel):
@@ -1972,20 +1928,6 @@ def _send_registration_email(event_title: str, registration_data: dict, to_email
     As an async def, smtplib's blocking calls ran on the event loop, and a slow or
     hung mail server stalled every request to the API.
     """
-    import os
-    import smtplib
-    from email.mime.text import MIMEText
-    from email.mime.multipart import MIMEMultipart
-
-    smtp_host = os.environ.get("SMTP_HOST", "mail.pomogaika.info")
-    smtp_port = int(os.environ.get("SMTP_PORT", "587"))
-    smtp_user = os.environ.get("SMTP_USER", "info@pomogaika.info")
-    smtp_password = os.environ.get("SMTP_PASSWORD", "")
-
-    if not smtp_password:
-        logger.warning("SMTP_PASSWORD not set, skipping registration email")
-        return
-
     try:
         # Build email body
         # `or ''`, not a .get() default: a field sent as null came through as "None None".
@@ -2005,17 +1947,7 @@ Email: {email}
 Платформа: {platform}
 """
 
-        msg = MIMEMultipart()
-        msg["From"] = smtp_user
-        msg["To"] = to_email
-        msg["Subject"] = f"Новая регистрация: {event_title}"
-        msg.attach(MIMEText(body, "plain", "utf-8"))
-
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            server.starttls()
-            server.login(smtp_user, smtp_password)
-            server.send_message(msg)
-
-        logger.info(f"Registration email sent for event '{event_title}' to {to_email}")
+        if mailer.send_text(to_email, f"Новая регистрация: {event_title}", body):
+            logger.info(f"Registration email sent for event '{event_title}' to {to_email}")
     except Exception as e:
         logger.error(f"Failed to send registration email: {e}")

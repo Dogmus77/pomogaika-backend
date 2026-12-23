@@ -26,6 +26,7 @@ from ai_routes import router as ai_router
 from auth import require_admin
 import prices          # 2.4: catalogue snapshot, /favorites/sync, /deals
 import price_alerts    # 2.4: daily price-drop push
+import article_autopilot  # weekly article: draft, review, publish + push
 import usage           # usage analytics (docs/analytics-contract.md)
 
 app = FastAPI(
@@ -40,6 +41,7 @@ app.include_router(public_router)
 app.include_router(ai_router)          # /ask, /pairings (2.3.0), /scan (2.4.0)
 app.include_router(prices.router)      # /favorites/sync, /deals (2.4.0)
 app.include_router(price_alerts.admin_router)  # /admin/jobs/price-drops (2.4.0)
+app.include_router(article_autopilot.admin_router)  # /admin/autopilot
 app.include_router(usage.admin_router)         # /admin/analytics
 
 app.add_middleware(
@@ -76,6 +78,7 @@ async def startup_warmup():
     print("🚀 Starting cache warmup...")
     asyncio.create_task(_warmup_cache())
     price_alerts.start_price_drop_scheduler()
+    article_autopilot.start_autopilot()
     usage.start_usage_writer()
 
 

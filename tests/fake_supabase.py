@@ -18,6 +18,9 @@ PRIMARY_KEYS = {
     "app_state": ("key",),
     "device_tokens": ("device_id",),
     "usage_events": ("id",),
+    "articles": ("id",),
+    "article_views": ("id",),
+    "experts": ("id",),
 }
 
 
@@ -67,6 +70,9 @@ class FakeSupabase:
             "usage_events": lambda: {"id": next(self._ids), "ts": now, "params": {}, "app_build": None,
                                      "lang": None, "visitor": None, "device_id": None, "text": None,
                                      "result_count": None, "latency_ms": None},
+            "articles": lambda: {"id": f"art-{next(self._ids)}", "translations": {}, "is_published": False,
+                                 "created_at": now, "refreshed_at": now},
+            "article_views": lambda: {"id": next(self._ids), "viewed_at": now},
         }.get(table, dict)()
 
     # --- supabase-py surface ---
