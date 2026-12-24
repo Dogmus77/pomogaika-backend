@@ -24,6 +24,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 | `usage.py` | Usage analytics: middleware logging /recommend, /search, /ask, /scan, /deals, /pairings to `usage_events`, batch writer, 90-day text retention, `/admin/analytics` (contract: `docs/analytics-contract.md`) |
 | `article_writer.py` | Николай's articles: topic calendar + everyday situations, prompt rules, bottles from the live catalogue as `{{W07}}` tags, reply checks with retries |
 | `article_autopilot.py` | Weekly article that comes out by itself (off by default): draft → e-mail → publish + push; state in `app_state`; `/admin/autopilot` |
+| `proofread.py` | Words in letters of the wrong alphabet ("patrebны"): `fix_texts()` for every new translation and article, hourly `check_all()` for articles, events and expert bios; corrections in `app_state` (`proofread`) |
 | `mailer.py` | Plain-text e-mail over SMTP |
 | `wine_parser.py` | Store parsers: ConsumParser, MercadonaParser, MasymasParser (+ HiperberParser, same Aktios platform), CondisParser, FroizParser, AlcampoParser (not registered), WineAggregator |
 | `render.yaml` | Render.com blueprint (Frankfurt, Python 3.11). Its `plan: free` is stale: the live service is on a paid plan set in the dashboard |
@@ -49,7 +50,7 @@ the days when *publishing* is still useful. The model may not write prices or br
 itself, `find_problems` rejects them. In the autopilot every state change is a
 compare-and-set on `rev` and the push is at-most-once: keep both when changing it.
 In review mode an article nobody could have seen (no mail, under 3 h left) is held.
-`ARTICLE_AUTOPILOT=off` disables the scheduler (local runs).
+`ARTICLE_AUTOPILOT=off` disables the scheduler, `TEXT_CHECK=off` the hourly text check (local runs).
 
 Usage analytics (`usage.py`, `docs/analytics-contract.md`): every request to
 /recommend, /search, /ask, /scan, /deals and /pairings leaves one row in

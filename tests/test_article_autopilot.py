@@ -679,7 +679,7 @@ def test_write_article_saves_a_translated_draft(monkeypatch):
 
     async def ask(prompt):
         seen["prompt"] = prompt
-        return "TITLE: Гости через час\nPUSH_TITLE: Гости\nPUSH: Что взять\nIMAGE: friends wine\nBODY:\n" + "слово " * 400
+        return "TITLE: Гости через час\nPUSH_TITLE: Гости\nPUSH: Что взять к браваc\nIMAGE: friends wine\nBODY:\n" + "слово " * 400
 
     async def translate(title, body, lang):
         return {"en": {"title": "Guests", "body": body}}
@@ -695,6 +695,7 @@ def test_write_article_saves_a_translated_draft(monkeypatch):
     row = db.rows("articles")[1]
     assert got["image_url"] == "new.jpg" and got["id"] == row["id"] and row["is_published"] is False and row["image_url"] == "new.jpg"
     assert row["body"].endswith("*Фото: [P](u) / [Pexels](s)*") and row["translations"]["en"]["title"] == "Guests"
+    assert got["draft"].push == "Что взять к бравас"        # the last letter was Latin
     assert got["language"] == "ru" and got["translations"] == row["translations"]
     assert "Соседка зовёт на чай" in seen["prompt"] and "- Старая" in seen["prompt"]
     assert seen["photo"] == ("friends wine", frozenset({"used.jpg"}))

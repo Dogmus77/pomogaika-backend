@@ -18,6 +18,7 @@ from collections import Counter, defaultdict
 import mailer
 from supabase_client import get_supabase, new_auth_client, supabase_query
 from auth import AdminUser, get_current_user, require_admin
+import proofread
 from translation import (translate_article, translate_event, translate_expert,
                          ATTRIBUTION_PREFIX, ATTRIBUTION_FOOTER_RE)
 from push_notifications import notify_new_article, notify_new_event, send_push_async
@@ -1000,6 +1001,9 @@ async def write_article(day, history: list, topic_text: Optional[str] = None) ->
     if draft is None:
         logger.error(f"Generate article: nothing usable for topic '{topic.key}'")
         return None
+    texts = {name: getattr(draft, name) for name in ("title", "body", "push_title", "push")}
+    for name, text in (await proofread.fix_texts(texts, "ru")).items():
+        setattr(draft, name, text)
 
     used = frozenset(a["image_url"] for a in articles if a.get("image_url"))
     image = await asyncio.to_thread(_fetch_stock_image, draft.image or "spanish wine", used)

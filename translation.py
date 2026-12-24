@@ -16,6 +16,7 @@ import json
 import logging
 import re
 
+import proofread
 from claude_client import HAIKU, structured_json
 
 logger = logging.getLogger(__name__)
@@ -133,7 +134,9 @@ async def _translate_to_all(fields: dict[str, str], source_lang: str) -> dict[st
             await asyncio.sleep(delay)
         results = await asyncio.gather(*(_translate_fields(fields, source_lang, lang, apart=bool(delay)) for lang in missing))
         done.update({lang: r for lang, r in zip(missing, results) if r})
-    return {lang: done[lang] for lang in targets if lang in done}
+    ready = [lang for lang in targets if lang in done]
+    # Haiku mixes alphabets within a word now and then, mostly in be and uk.
+    return dict(zip(ready, await asyncio.gather(*(proofread.fix_texts(done[lang], lang, fields) for lang in ready))))
 
 
 async def translate_article(title: str, body: str, source_lang: str) -> dict:

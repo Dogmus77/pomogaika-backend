@@ -27,6 +27,7 @@ from auth import require_admin
 import prices          # 2.4: catalogue snapshot, /favorites/sync, /deals
 import price_alerts    # 2.4: daily price-drop push
 import article_autopilot  # weekly article: draft, review, publish + push
+import proofread       # words in letters of the wrong alphabet
 import usage           # usage analytics (docs/analytics-contract.md)
 
 app = FastAPI(
@@ -79,6 +80,7 @@ async def startup_warmup():
     asyncio.create_task(_warmup_cache())
     price_alerts.start_price_drop_scheduler()
     article_autopilot.start_autopilot()
+    proofread.start_text_check()
     usage.start_usage_writer()
 
 
