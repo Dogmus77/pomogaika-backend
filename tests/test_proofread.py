@@ -27,8 +27,11 @@ def model(monkeypatch):
         m.asked.append((model, request))
         if m.answers is None:
             return None
-        return {"items": [{"id": i["id"], "replacement": m.answers.get(i["fragment"], i["fragment"])}
-                          for i in request["items"]]}
+
+        def answer(fragment):          # a list = different answers in turn
+            a = m.answers.get(fragment, fragment)
+            return a.pop(0) if isinstance(a, list) else a
+        return {"items": [{"id": i["id"], "replacement": answer(i["fragment"])} for i in request["items"]]}
     monkeypatch.setattr(pr, "structured_json", structured_json)
     return m
 
@@ -44,7 +47,7 @@ def fix(text, lang, source=None):
     ("be", "Для поўначы возьмicie кава", ["возьмicie"]),
     ("be", "вазьмите бутэльку", ["вазьмите"]),
     ("uk", "сир напівтверdyй, Рекуенsaa", ["напівтверdyй", "Рекуенsaa"]),
-    ("uk", "п'ють і їдять об'єднані", []),
+    ("uk", "п'ють і їдять об'єднані, перебʼє, запам’ятайте", []),
     ("uk", "два таMasymas разом", ["таMasymas"]),
     ("ru", "креветки a la плancha", ["плancha"]),
     ("ru", "**Vallformosa Cava Proa Brut** (Condis, 5,29 €), DOCa Rioja", []),
@@ -90,10 +93,22 @@ def test_model_corrects_in_place(model):
     model.answers = {"patrebны": "патрэбны", "talerka": "талерка"}
     text = "У руцэ talerka.\n\n**Сок** patrebны ўсім, patrebны!"
     assert fix(text, "be", "В руке тарелка") == "У руцэ талерка.\n\n**Сок** патрэбны ўсім, патрэбны!"
-    [(name, request)] = model.asked
-    assert name == "claude-sonnet-5-5" and request["original"] == "В руке тарелка" and request["language"].startswith("Belarusian")
+    (name, request), *more = model.asked
+    assert more == [(name, request)] * 2 and name == "claude-sonnet-5-5" and request["original"] == "В руке тарелка" and request["language"].startswith("Belarusian")
     assert request["items"] == [{"id": 0, "fragment": "talerka", "surely_wrong": False, "context": text},
                                 {"id": 1, "fragment": "patrebны", "surely_wrong": True, "context": text}]
+
+
+def test_the_most_frequent_answer_wins(model):
+    model.answers = {"винамі": ["відамі", "вінамі", "вінамі"], "цэнніки": ["цэн내кі", "цэннікі", "цэннікі"]}
+    assert fix("з винамі, але цэнніки", "be") == "з вінамі, але цэннікі"
+
+
+def test_letters_of_a_third_alphabet_are_wrong(model):
+    assert [f.text for f in pr.find_wrong("але цэн내кі, ολα", "be")] == ["цэн내кі", "ολα"]
+    model.answers = {"цэн내кі": "цэннікі"}
+    assert fix("але цэн내кі", "be") == "але цэннікі"
+    assert not pr.find_wrong("1ª y 2º año, 5 °C", "es")
 
 
 def test_a_fragment_that_is_a_paragraph_comes_with_its_neighbours(model):
@@ -112,14 +127,14 @@ def test_clean_text_costs_nothing(model):
 
 
 def test_a_term_may_stay(model):
-    assert fix("чарыса, chorizo", "be", "чорисо") == "чарыса, chorizo" and len(model.asked) == 1
+    assert fix("чарыса, chorizo", "be", "чорисо") == "чарыса, chorizo" and len(model.asked) == 3
 
 
 @pytest.mark.parametrize("answer", ["patrebны", "патрebны", "", "нужны и щит", "**патрэбны**", "патрэбны\nўсім", "слова " * 20])
 def test_unusable_answer_leaves_the_text_and_asks_the_other_model(model, answer):
     model.answers = {"patrebны": answer}
     assert fix("сок patrebны ўсім", "be") == "сок patrebны ўсім"
-    assert [name for name, _ in model.asked] == ["claude-sonnet-5-5", pr.HAIKU]
+    assert [name for name, _ in model.asked] == ["claude-sonnet-5-5"] * 3 + [pr.HAIKU]
 
 
 def test_failures_leave_the_text(model, monkeypatch):
@@ -145,7 +160,7 @@ def test_every_translation_goes_through_the_check(model, monkeypatch):
     model.answers = {"patrebны": "патрэбны"}
     got = asyncio.run(tr.translate_article("Танины", "нужны", "ru"))
     assert got["be"] == {"title": "Таніны", "body": "патрэбны"} and got["en"] == {"title": "T", "body": "B"}
-    assert len(model.asked) == 1
+    assert len(model.asked) == 3
 
 
 # --- texts already in the database ---

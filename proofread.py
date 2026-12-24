@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import unicodedata
+from collections import Counter
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
 
@@ -31,7 +32,9 @@ from supabase_client import get_supabase
 logger = logging.getLogger(__name__)
 
 # Haiku made the mistakes, so a stronger model corrects them; Haiku only stands in for it.
-MODELS = ("claude-sonnet-5-5", HAIKU)
+# Sonnet slips too ("цэн내кі", "відамі" for "вінамі"), so it's asked three times and the
+# most frequent answer is taken.
+MODELS = (("claude-sonnet-5-5", 3), (HAIKU, 1))
 
 LANG_NAMES = {"en": "English", "es": "Spanish as spoken in Spain", "ru": "Russian",
               "uk": "Ukrainian", "be": "Belarusian (official orthography)"}
@@ -39,6 +42,7 @@ CYRILLIC_LANGS = ("ru", "uk", "be")
 
 CYR, LAT = "\u0400-\u04ff", "A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f"
 WORD = re.compile(r"[^\W\d_]+(?:['’ʼ][^\W\d_]+)*")
+OTHER = re.compile(f"(?![{CYR}{LAT}ªºʼ])[^\\W\\d_]")          # any third alphabet (ʼ is an apostrophe)
 MIXED = re.compile(f"[{CYR}][{LAT}]|[{LAT}][{CYR}]")
 HAS_CYR = re.compile(f"[{CYR}]")
 LATIN_LOWER = re.compile("[a-z\u00df-\u00f6\u00f8-\u00ff]{3,}")
@@ -66,7 +70,7 @@ class Fragment(NamedTuple):
 
 def _is_wrong(word: str, lang: str, known: Optional[set]) -> Optional[bool]:
     """True = surely wrong, False = suspicious, None = fine."""
-    if MIXED.search(word):
+    if MIXED.search(word) or OTHER.search(word):
         return True
     if lang not in CYRILLIC_LANGS:
         return True if HAS_CYR.search(word) else None
@@ -98,7 +102,7 @@ def find_wrong(text: str, lang: str, source: Optional[str] = None) -> list[Fragm
 def _swap_twins(word: str, lang: str) -> str:
     """'танiны' with a Latin i, 'Тempranillo' with a Cyrillic Т: single letters that look the
     same in both alphabets. Longer runs ('возьмicie') may be misspelled, those go to the model."""
-    if not MIXED.search(word):
+    if not MIXED.search(word) or OTHER.search(word):
         return word
     twins = _TWINS_UK_BE if lang in ("uk", "be") else _TWINS
     latin, cyrillic = re.findall(f"[{LAT}]+", word), re.findall(f"[{CYR}]+", word)
@@ -183,25 +187,30 @@ async def _fix(fields: dict[str, str], lang: str, source: Optional[dict[str, str
 
     fixes: dict[str, str] = {}
     answered = False
-    for model in MODELS:
+    for model, times in MODELS:
         left = [(f, context) for text, (f, context) in asked.items() if text not in fixes]
         if not left:
             break
         request = {"language": LANG_NAMES.get(lang, lang), **({"original": original} if original else {}),
                    "items": [{"id": i, "fragment": f.text, "surely_wrong": f.certain, "context": context}
                              for i, (f, context) in enumerate(left)]}
-        data = await structured_json(system=SYSTEM_PROMPT, user=json.dumps(request, ensure_ascii=False),
-                                     schema=SCHEMA, label=f"Proofread {lang}", model=model,
-                                     effort="low", max_tokens=8000, timeout=90, max_retries=1)
-        if data is None:
-            continue
-        answered = True
-        for item in data.get("items") or []:
-            i, new = item.get("id"), (item.get("replacement") or "").strip()
-            if isinstance(i, int) and 0 <= i < len(left) and _acceptable(*left[i], new, lang):
-                fixes[left[i][0].text] = new
-            else:
-                logger.warning(f"Proofread {lang}: reply not used: {item}")
+        replies = await asyncio.gather(*(structured_json(
+            system=SYSTEM_PROMPT, user=json.dumps(request, ensure_ascii=False), schema=SCHEMA,
+            label=f"Proofread {lang}", model=model, effort="low", max_tokens=8000, timeout=90, max_retries=1)
+            for _ in range(times)))
+        votes: dict[str, Counter] = {}
+        for data in replies:
+            answered = answered or data is not None
+            for item in (data or {}).get("items") or []:
+                i, new = item.get("id"), (item.get("replacement") or "").strip()
+                if isinstance(i, int) and 0 <= i < len(left) and _acceptable(*left[i], new, lang):
+                    votes.setdefault(left[i][0].text, Counter())[new] += 1
+                else:
+                    logger.warning(f"Proofread {lang}: reply not used: {item}")
+        for old, answers in votes.items():
+            if len(answers) > 1:
+                logger.info(f"Proofread {lang}: {old}: {dict(answers)}")
+            fixes[old] = answers.most_common(1)[0][0]
 
     for name, text in fields.items():
         for f in reversed(find_wrong(text or "", lang, original)):
@@ -235,7 +244,7 @@ def _listed(changes: list[tuple[str, str]]) -> str:
 # --- texts already in the database -------------------------------------------------------------
 
 STATE_KEY = "proofread"
-RULES = 2          # raise it after a change to the rules above, and every text is checked again
+RULES = 3          # raise it after a change to the rules above, and every text is checked again
 TABLES = {"articles": ("title", "body"), "events": ("title", "description"), "experts": ("bio",)}
 FIRST_CHECK, CHECK_EVERY = 60, 3600          # seconds; the first one waits for the catalogue
 KEEP_CHANGES = 500
