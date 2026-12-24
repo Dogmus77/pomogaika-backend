@@ -6,6 +6,8 @@ Auto-reconnects if connection is lost.
 
 import os
 import logging
+
+import httpx
 from fastapi import HTTPException
 from supabase import create_client, Client, ClientOptions
 
@@ -17,13 +19,24 @@ SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
 _client: Client | None = None
 
 
+def _options(**kw) -> ClientOptions:
+    """Client options with an HTTP/1.1 connection pool.
+
+    supabase-py's own client speaks HTTP/2: one connection for all requests. Our requests
+    come from several threads, and two of them reading that connection at once ended in
+    "ReadError: [Errno 11] Resource temporarily unavailable" about once a day. Over
+    HTTP/1.1 every request in flight has a connection of its own.
+    """
+    return ClientOptions(httpx_client=httpx.Client(http2=False, timeout=120, follow_redirects=True), **kw)
+
+
 def _create_client() -> Client:
     """Create a fresh Supabase client"""
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
         raise RuntimeError(
             "SUPABASE_URL and SUPABASE_SERVICE_KEY must be set in environment"
         )
-    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, options=_options())
 
 
 def get_supabase() -> Client:
@@ -39,7 +52,7 @@ def get_supabase() -> Client:
 # switches that client's DB requests from the service key to the user's 1-hour JWT,
 # so the whole backend ran as the last admin who logged in. Once that token expired,
 # any admin with a still-valid token of their own got a 500 from get_current_user.
-_AUTH_OPTIONS = ClientOptions(auto_refresh_token=False, persist_session=False)
+_AUTH_OPTIONS = {"auto_refresh_token": False, "persist_session": False}
 _auth_client: Client | None = None
 
 
@@ -47,14 +60,14 @@ def get_auth_client() -> Client:
     """Shared client for stateless auth calls only (get_user with an explicit JWT)."""
     global _auth_client
     if _auth_client is None:
-        _auth_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, options=_AUTH_OPTIONS)
+        _auth_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, options=_options(**_AUTH_OPTIONS))
     return _auth_client
 
 
 def new_auth_client() -> Client:
     """Throwaway client for calls that start a session (sign-in, refresh), so no
     session state is ever shared between requests or users."""
-    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, options=_AUTH_OPTIONS)
+    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, options=_options(**_AUTH_OPTIONS))
 
 
 def reset_supabase():
