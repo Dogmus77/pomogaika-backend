@@ -272,6 +272,14 @@ def _when(iso: str) -> str:
     return f"{article_writer.ru_date(dt.date())} в {dt:%H:%M}"
 
 
+LANG_RU = {"en": "английский", "es": "испанский", "ru": "русский", "uk": "украинский", "be": "белорусский"}
+
+
+def _missing_languages(article: dict) -> list[str]:
+    done = article.get("translations") or {}
+    return [lang for lang in ALL_LANGUAGES if lang != article["language"] and lang not in done]
+
+
 async def _mail(settings: dict, subject: str, body: str, image_url: Optional[str] = None) -> bool:
     if not settings.get("notify_email"):
         return False
@@ -298,6 +306,10 @@ def _draft_mail(settings: dict, pending: dict, article: dict) -> tuple[str, str,
                 + (" вместе с пушем." if settings["push"] else ", без пуша.")
                 + "\nПравки, сохранённые в админке до этого времени, попадут в статью."
                   "\nНе нравится: на странице «Статьи» есть «Пропустить» и «Написать другую».")
+    if missing := _missing_languages(article):
+        head += (f"\n\nНе хватает перевода: {', '.join(LANG_RU[lang] for lang in missing)}. Перед выходом сервер "
+                 "попробует ещё раз. Если не получится, на этом языке покажется русский текст. "
+                 "Запустить перевод самому: кнопка 🌐 на странице «Статьи».")
     text = re.sub(r"[*#]+ ?", "", article["body"])
     return (subject, f"{head}\n\nРедактировать: {link}\n\n"
                        f"Пуш: {pending['push_title']}\n{pending['push']}\n\n{'-' * 40}\n\n"
@@ -347,7 +359,7 @@ async def _publish(state: dict, settings: dict, now: datetime) -> str:
         translations = None
         current = article.get("translations") or {}
         edited = text_hash(article) != known
-        if edited or any(lang not in current for lang in ALL_LANGUAGES if lang != article["language"]):
+        if edited or _missing_languages(article):
             # Saving a draft doesn't re-translate it, so an edit is still only in Russian.
             # A language that fails keeps its previous version, as everywhere else.
             translations = {**current, **await translate_article(article["title"], article["body"], article["language"])}

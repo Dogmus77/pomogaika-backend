@@ -22,6 +22,12 @@ logger = logging.getLogger(__name__)
 
 TRANSLATION_MODEL = HAIKU
 
+# Pauses in seconds before asking again for the languages that failed. The SDK has
+# its own quick retries, but a cut-off or malformed reply isn't an error to it.
+# Asking again goes field by field: for one article Haiku kept answering in Belarusian
+# with the title and an empty body (2026-12-24), and alone the body can't be skipped.
+RETRY_DELAYS = (3, 20)
+
 # All supported app languages
 ALL_LANGUAGES = ["en", "es", "ru", "uk", "be"]
 
@@ -53,16 +59,17 @@ ATTRIBUTION_FOOTER_RE = re.compile(
 
 SYSTEM_PROMPT = """You translate content for Pomogaika, an app that helps people choose wine in Spanish supermarkets (Consum, Mercadona, Masymas, Condis, Froiz, Hiperber).
 
-Translate the value of every field in the JSON you are given, and return the same fields.
+Translate the value of every field in the JSON you are given, and return the same fields. Translate each one in full; never leave a field empty.
 
 - Keep the meaning and the friendly, unpretentious voice. It should read as if written in the target language, not translated.
 - Preserve the Markdown exactly: **bold**, *italic*, headings, lists, blank lines between paragraphs, --- separators and links. Translate link text, never change a URL.
 - Keep wine names, grape varieties, D.O. regions, store names and brands as written.
 - Keep people's names as written."""
 
-async def _translate_fields(fields: dict[str, str], source_lang: str, target_lang: str) -> dict[str, str] | None:
+async def _translate_fields(fields: dict[str, str], source_lang: str, target_lang: str,
+                            apart: bool = False) -> dict[str, str] | None:
     """
-    Translate a set of named text fields in one request.
+    Translate a set of named text fields in one request, or `apart`: one request per field.
     Returns {field: translation} with every field present, or None on failure.
     """
     fields = {k: v for k, v in fields.items() if v and v.strip()}
@@ -80,6 +87,9 @@ async def _translate_fields(fields: dict[str, str], source_lang: str, target_lan
     pair = f"{source_lang}->{target_lang}"
 
     try:
+        if apart and len(fields) > 1:
+            parts = await asyncio.gather(*(_translate_fields({k: v}, source_lang, target_lang) for k, v in fields.items()))
+            return {k: v for part in parts for k, v in part.items()} if all(parts) else None
         return await _request(fields, schema, source_lang, target_lang, pair)
     except Exception:
         # One language failing must not discard the others, already paid for.
@@ -108,10 +118,22 @@ async def _request(fields: dict[str, str], schema: dict, source_lang: str, targe
 
 
 async def _translate_to_all(fields: dict[str, str], source_lang: str) -> dict[str, dict[str, str]]:
-    """Translate fields into every other app language in parallel."""
+    """Translate fields into every other app language in parallel. Languages that fail are
+    asked for again; one that keeps failing is absent from the result."""
+    if not any(v and v.strip() for v in fields.values()):
+        return {}
     targets = [lang for lang in ALL_LANGUAGES if lang != source_lang]
-    results = await asyncio.gather(*(_translate_fields(fields, source_lang, lang) for lang in targets))
-    return {lang: r for lang, r in zip(targets, results) if r}
+    done: dict[str, dict[str, str]] = {}
+    for delay in (0, *RETRY_DELAYS):
+        missing = [lang for lang in targets if lang not in done]
+        if not missing:
+            break
+        if delay:
+            logger.warning(f"Translation from {source_lang}: asking again for {missing}")
+            await asyncio.sleep(delay)
+        results = await asyncio.gather(*(_translate_fields(fields, source_lang, lang, apart=bool(delay)) for lang in missing))
+        done.update({lang: r for lang, r in zip(missing, results) if r})
+    return {lang: done[lang] for lang in targets if lang in done}
 
 
 async def translate_article(title: str, body: str, source_lang: str) -> dict:

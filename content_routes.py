@@ -972,8 +972,8 @@ async def _ask_article_model(prompt: str) -> Optional[str]:
 async def write_article(day, history: list, topic_text: Optional[str] = None) -> Optional[dict]:
     """
     Write an article that comes out on `day`, save it as a draft and translate it.
-    Topics, rules and checks live in article_writer. Returns {"id", "title", "body",
-    "draft"} or None. `history` is the list of topics already used.
+    Topics, rules and checks live in article_writer. Returns the saved row's id, title,
+    body, image_url, language and translations plus "draft", or None. `history` is the list of topics already used.
     """
     import random
     import article_writer
@@ -1026,8 +1026,9 @@ async def write_article(day, history: list, topic_text: Optional[str] = None) ->
     article_id = result.data[0]["id"]
     logger.info(f"Generated article: '{draft.title}' (id: {article_id}, topic: {topic.key}, "
                 f"warnings: {draft.warnings or 'none'})")
-    await _translate_article_task_async(article_id, draft.title, body, "ru")
-    return {"id": article_id, "title": draft.title, "body": body, "image_url": image_url, "draft": draft}
+    translations = await _translate_article_task_async(article_id, draft.title, body, "ru")
+    return {"id": article_id, "title": draft.title, "body": body, "image_url": image_url, "language": "ru",
+            "translations": translations, "draft": draft}
 
 
 async def _generate_article_task(topic_text: Optional[str] = None):
@@ -1889,9 +1890,9 @@ def _save_translations(table: str, row_id: str, fresh: dict) -> None:
     sb.table(table).update({"translations": {**existing, **fresh}}).eq("id", row_id).execute()
 
 
-async def _translate_article_task_async(article_id: str, title: str, body: str, language: str):
+async def _translate_article_task_async(article_id: str, title: str, body: str, language: str) -> dict:
     """Async background task: translate article and save to DB.
-    Called via asyncio.create_task() from endpoints.
+    Called via asyncio.create_task() from endpoints. Returns the saved translations.
     """
     try:
         logger.info(f"Starting translation for article {article_id} (body_len={len(body)})...")
@@ -1901,8 +1902,10 @@ async def _translate_article_task_async(article_id: str, title: str, body: str, 
             logger.info(f"Translation completed for article {article_id}: {list(translations.keys())}")
         else:
             logger.warning(f"Translation returned empty for article {article_id}")
+        return translations
     except Exception as e:
         logger.error(f"Translation failed for article {article_id}: {e}", exc_info=True)
+        return {}
 
 
 async def _translate_event_task_async(event_id: str, title: str, description: str | None, language: str):

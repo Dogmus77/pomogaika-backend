@@ -25,6 +25,7 @@ class World:
         self.db, self.pushes, self.mails, self.written, self.translated = FakeSupabase(), [], [], [], []
         self.warnings, self.fail_writing, self.now, self.mail_works = [], False, None, True
         self.during_writing = self.during_translation = lambda: None
+        self.lost = ()                     # languages whose translation fails while writing
         for m in (ap, cr, supabase_client):
             monkeypatch.setattr(m, "get_supabase", lambda: self.db)
         monkeypatch.setattr(ap, "_tick_lock", asyncio.Lock())
@@ -42,8 +43,9 @@ class World:
                              topic=f"topic{n}", warnings=list(self.warnings))
             row = self.db.table("articles").insert({
                 "title": draft.title, "body": draft.body, "language": "ru", "image_url": f"https://photos/{n}.jpg",
-                "translations": {l: {"title": l, "body": l} for l in ("en", "es", "uk", "be")}}).execute().data[0]
-            return {"id": row["id"], "title": draft.title, "body": draft.body, "image_url": row["image_url"], "draft": draft}
+                "translations": {l: {"title": l, "body": l} for l in ("en", "es", "uk", "be") if l not in self.lost}}).execute().data[0]
+            return {"id": row["id"], "title": draft.title, "body": draft.body, "image_url": row["image_url"],
+                    "language": "ru", "translations": row["translations"], "draft": draft}
 
         async def push(title, body, data=None, source_lang="ru"):
             self.pushes.append((title, body, data))
@@ -582,6 +584,23 @@ def test_time_cannot_be_changed_while_writing(w):
     assert e.value.status_code == 409 and ap.load_settings()["hour"] == 15
 
 
+def test_mail_names_the_missing_translation(w):
+    w.on(); w.tick(DAY_BEFORE)
+    assert "перевода" not in w.mails[0][2]
+    w.lost = ("be", "en")
+    w.rewrite()
+    assert "Не хватает перевода: английский, белорусский." in w.mails[-1][2]
+    assert w.pending["status"] == "scheduled"
+    assert w.tick(SLOT) == "published" and set(w.article(1)["translations"]) == {"en", "es", "uk", "be"}
+
+
+def test_mail_about_a_held_draft_names_the_missing_translation(w):
+    w.warnings, w.lost = ["Слишком короткая"], ("uk",)
+    w.on()
+    assert w.tick(DAY_BEFORE) == "held"
+    assert "НЕ выйдет" in w.mails[0][2] and "Не хватает перевода: украинский." in w.mails[0][2]
+
+
 def test_failed_translation_keeps_the_previous_one(w, monkeypatch):
     async def nothing(title, body, lang):
         return {}
@@ -676,6 +695,7 @@ def test_write_article_saves_a_translated_draft(monkeypatch):
     row = db.rows("articles")[1]
     assert got["image_url"] == "new.jpg" and got["id"] == row["id"] and row["is_published"] is False and row["image_url"] == "new.jpg"
     assert row["body"].endswith("*Фото: [P](u) / [Pexels](s)*") and row["translations"]["en"]["title"] == "Guests"
+    assert got["language"] == "ru" and got["translations"] == row["translations"]
     assert "Соседка зовёт на чай" in seen["prompt"] and "- Старая" in seen["prompt"]
     assert seen["photo"] == ("friends wine", frozenset({"used.jpg"}))
 
