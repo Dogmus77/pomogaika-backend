@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
 
@@ -49,6 +50,11 @@ _TWINS = dict(zip("aceopxyABCEHKMOPTX", "асеорхуАВСЕНКМОРТХ"))
 _TWINS_UK_BE = {**_TWINS, "i": "і", "I": "І", "í": "і", "ï": "ї"}
 
 
+def _plain(word: str) -> str:
+    """'Rías' and 'rias' are the same word when looking it up in the original."""
+    return "".join(c for c in unicodedata.normalize("NFD", word.lower()) if not unicodedata.combining(c))
+
+
 # --- finding ----------------------------------------------------------------------------------
 
 class Fragment(NamedTuple):
@@ -65,16 +71,16 @@ def _is_wrong(word: str, lang: str, known: Optional[set]) -> Optional[bool]:
     if lang not in CYRILLIC_LANGS:
         return True if HAS_CYR.search(word) else None
     if lang in ALIEN and ALIEN[lang].search(word):
-        return False
+        return True
     # Latin words are normal here (wines, grapes), unless the original doesn't have them.
-    if known is not None and LATIN_LOWER.fullmatch(word) and word not in known:
+    if known is not None and LATIN_LOWER.fullmatch(word) and _plain(word) not in known:
         return False
     return None
 
 
 def find_wrong(text: str, lang: str, source: Optional[str] = None) -> list[Fragment]:
     """Fragments of `text` in letters of the wrong alphabet; neighbouring words are one fragment."""
-    known = {w.lower() for w in WORD.findall(source)} if source is not None else None
+    known = {_plain(w) for w in WORD.findall(source)} if source is not None else None
     links = [m.span() for m in LINK.finditer(text)]
     found: list[Fragment] = []
     for m in WORD.finditer(text):
@@ -109,14 +115,18 @@ def _swap_twins(word: str, lang: str) -> str:
 
 SYSTEM_PROMPT = """You proofread texts of Pomogaika, an app that helps people choose wine in Spanish supermarkets.
 
-A program found fragments that may contain letters of the wrong alphabet or a word left in another language. For every item return the replacement that goes exactly in the place of the fragment in its sentence.
+A program found fragments that may contain letters of the wrong alphabet or a word left in another language. For every item return the replacement that goes exactly in the place of the fragment; "context" is the text around it.
 
 - Write the word as it is correctly spelled in the language of the text, in the grammatical form the sentence needs. Keep the capitalization.
 - Never mix Latin and Cyrillic letters in one word.
+- An item with "surely_wrong": true must change. In an English or Spanish text nothing stays in Cyrillic: translate the fragment.
+- The words around the fragment stay, so don't repeat them in the replacement.
 - The name of a wine, grape, region, store, dish or brand may be in Latin letters if that is how it is normally written.
 - Words that ran together get a space between them.
 - If the fragment is right as it is, return it unchanged.
 - Return only the replacement: no quotes, Markdown or comments. Don't change anything else in the sentence."""
+
+AROUND = 200          # characters of context on each side
 
 SCHEMA = {
     "type": "object",
@@ -128,11 +138,15 @@ SCHEMA = {
 }
 
 
-def _acceptable(old: Fragment, new: str, lang: str) -> bool:
+DOUBLED = re.compile(r"\b(\w+) \1\b", re.I)
+
+
+def _acceptable(old: Fragment, context: str, new: str, lang: str) -> bool:
     if new == old.text:
         return not old.certain
     return (bool(new.strip()) and len(new) <= 3 * len(old.text) + 20
-            and not re.search(r"[\n*_#<>\[\]()\ufffd]", new) and not find_wrong(new, lang))
+            and not re.search(r"[\n*_#<>\[\]()\ufffd]", new) and not find_wrong(new, lang)
+            and len(DOUBLED.findall(context.replace(old.text, new))) <= len(DOUBLED.findall(context)))
 
 
 class Fixed(NamedTuple):
@@ -160,11 +174,10 @@ async def _fix(fields: dict[str, str], lang: str, source: Optional[dict[str, str
     fields = {k: outside_links(v, lambda t: WORD.sub(swap, t)) if v else v for k, v in fields.items()}
     original = "\n\n".join(v for v in source.values() if v) if source else None
 
-    asked: dict[str, tuple[Fragment, str]] = {}          # each fragment once, with its paragraph
+    asked: dict[str, tuple[Fragment, str]] = {}          # each fragment once, with the text around it
     for text in fields.values():
         for f in find_wrong(text or "", lang, original):
-            before, after = text.rfind("\n", 0, f.start) + 1, text.find("\n", f.end)
-            asked.setdefault(f.text, (f, text[before:after if after >= 0 else None]))
+            asked.setdefault(f.text, (f, text[max(0, f.start - AROUND):f.end + AROUND]))
     if not asked:
         return Fixed(fields, changes, True)
 
@@ -175,7 +188,8 @@ async def _fix(fields: dict[str, str], lang: str, source: Optional[dict[str, str
         if not left:
             break
         request = {"language": LANG_NAMES.get(lang, lang), **({"original": original} if original else {}),
-                   "items": [{"id": i, "fragment": f.text, "sentence": context} for i, (f, context) in enumerate(left)]}
+                   "items": [{"id": i, "fragment": f.text, "surely_wrong": f.certain, "context": context}
+                             for i, (f, context) in enumerate(left)]}
         data = await structured_json(system=SYSTEM_PROMPT, user=json.dumps(request, ensure_ascii=False),
                                      schema=SCHEMA, label=f"Proofread {lang}", model=model,
                                      effort="low", max_tokens=8000, timeout=90, max_retries=1)
@@ -184,7 +198,7 @@ async def _fix(fields: dict[str, str], lang: str, source: Optional[dict[str, str
         answered = True
         for item in data.get("items") or []:
             i, new = item.get("id"), (item.get("replacement") or "").strip()
-            if isinstance(i, int) and 0 <= i < len(left) and _acceptable(left[i][0], new, lang):
+            if isinstance(i, int) and 0 <= i < len(left) and _acceptable(*left[i], new, lang):
                 fixes[left[i][0].text] = new
             else:
                 logger.warning(f"Proofread {lang}: reply not used: {item}")
@@ -221,13 +235,14 @@ def _listed(changes: list[tuple[str, str]]) -> str:
 # --- texts already in the database -------------------------------------------------------------
 
 STATE_KEY = "proofread"
+RULES = 2          # raise it after a change to the rules above, and every text is checked again
 TABLES = {"articles": ("title", "body"), "events": ("title", "description"), "experts": ("bio",)}
 FIRST_CHECK, CHECK_EVERY = 60, 3600          # seconds; the first one waits for the catalogue
 KEEP_CHANGES = 500
 
 
 def _version(row: dict, names: tuple) -> str:
-    texts = [[row.get(n) for n in names], row.get("translations") or {}]
+    texts = [RULES, [row.get(n) for n in names], row.get("translations") or {}]
     return hashlib.sha256(json.dumps(texts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 

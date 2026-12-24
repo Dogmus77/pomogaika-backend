@@ -61,6 +61,8 @@ def test_latin_word_is_suspicious_only_if_the_original_does_not_have_it():
     text = "talerka з аліўе, brut nature, Faustino"
     assert [(f.text, f.certain) for f in pr.find_wrong(text, "be", "тарелка с оливье, brut nature")] == [("talerka", False)]
     assert not pr.find_wrong(text, "be")
+    assert pr.find_wrong("з винамі", "be")[0].certain         # Belarusian has no "и" at all
+    assert not pr.find_wrong("добры rias baixas", "be", "хороший Rías Baixas")
 
 
 # --- lookalike letters: no model needed ---
@@ -90,8 +92,19 @@ def test_model_corrects_in_place(model):
     assert fix(text, "be", "В руке тарелка") == "У руцэ талерка.\n\n**Сок** патрэбны ўсім, патрэбны!"
     [(name, request)] = model.asked
     assert name == "claude-sonnet-5-5" and request["original"] == "В руке тарелка" and request["language"].startswith("Belarusian")
-    assert request["items"] == [{"id": 0, "fragment": "talerka", "sentence": "У руцэ talerka."},
-                                {"id": 1, "fragment": "patrebны", "sentence": "**Сок** patrebны ўсім, patrebны!"}]
+    assert request["items"] == [{"id": 0, "fragment": "talerka", "surely_wrong": False, "context": text},
+                                {"id": 1, "fragment": "patrebны", "surely_wrong": True, "context": text}]
+
+
+def test_a_fragment_that_is_a_paragraph_comes_with_its_neighbours(model):
+    model.answers = {"козий сыр": "goat cheese"}
+    assert fix("- Jamón\n\nкозий сыр\n\nseafood", "en", "козий сыр") == "- Jamón\n\ngoat cheese\n\nseafood"
+    assert model.asked[0][1]["items"][0]["context"].startswith("- Jamón")
+
+
+def test_the_answer_must_not_repeat_the_word_next_to_it(model):
+    model.answers = {"worthy": "з"}
+    assert fix("складанейшае, з worthy арэхавымі", "be", "с ореховыми") == "складанейшае, з worthy арэхавымі"
 
 
 def test_clean_text_costs_nothing(model):
@@ -177,6 +190,14 @@ def test_an_edit_is_checked_again(db, model):
     asyncio.run(pr.check_all())
     db.rows("articles")[1]["body"] = "Новый текст, браваc"
     assert asyncio.run(pr.check_all()) == 1 and db.rows("articles")[1]["body"] == "Новый текст, бравас"
+
+
+def test_new_rules_mean_a_new_check(db, model, monkeypatch):
+    asyncio.run(pr.check_all())
+    asked = len(model.asked)
+    monkeypatch.setattr(pr, "RULES", pr.RULES + 1)
+    asyncio.run(pr.check_all())
+    assert len(model.asked) == 2 * asked
 
 
 def test_model_down_means_another_try_next_time(db, model):
