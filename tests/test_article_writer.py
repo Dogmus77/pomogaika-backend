@@ -37,7 +37,7 @@ def test_mothers_day_window_ends_before_first_sunday_of_may():
 
 
 @pytest.mark.parametrize("day,key", [
-    (date(2026, 12, 24), "new_year"), (date(2026, 12, 31), "reyes"), (date(2027, 1, 2), "reyes"),
+    (date(2026, 12, 24), "new_year"), (date(2026, 12, 30), "new_year_eve"), (date(2026, 12, 31), "new_year_eve"), (date(2027, 1, 2), "reyes"),
     (date(2027, 1, 7), "january_budget"), (date(2027, 2, 11), "valentine"), (date(2027, 3, 18), "semana_santa"),
     (date(2027, 7, 8), "terrace_bbq")])
 def test_occasion_by_date(day, key):
@@ -47,6 +47,12 @@ def test_occasion_by_date(day, key):
 def test_no_barbecue_in_december():
     keys = {aw.pick_topic(D, [{"topic": "new_year", "date": "2026-12-22"}], random.Random(i)).key for i in range(200)}
     assert keys and not keys & {"terrace_bbq", "picnic", "salad_dinner", "new_year"}
+
+
+def test_new_years_eve_comes_before_the_next_holiday():
+    used = [{"topic": "new_year", "date": "2026-12-24"}, {"topic": "reyes", "date": "2026-12-31"}]
+    assert aw.pick_topic(date(2026, 12, 31), used).key == "new_year_eve"
+    assert aw.pick_topic(date(2026, 12, 31), used[:1] + [{"topic": "new_year_eve", "date": "2026-12-31"}]).key == "reyes"
 
 
 def test_used_topics_come_back_only_after_a_while():
